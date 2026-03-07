@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Ave.Extensions.SocketIO.Server.EngineIO;
 
@@ -11,13 +13,23 @@ public class EngineIOSessionStore : IEngineIOSessionStore
         new ConcurrentDictionary<string, IEngineIOSession>();
 
     private readonly ISessionIdGenerator _idGenerator;
+    private readonly ILogger<EngineIOSessionStore> _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="EngineIOSessionStore"/> class.
     /// </summary>
     public EngineIOSessionStore(ISessionIdGenerator idGenerator)
+        : this(idGenerator, NullLogger<EngineIOSessionStore>.Instance)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="EngineIOSessionStore"/> class.
+    /// </summary>
+    public EngineIOSessionStore(ISessionIdGenerator idGenerator, ILogger<EngineIOSessionStore> logger)
     {
         _idGenerator = idGenerator;
+        _logger = logger;
     }
 
     /// <inheritdoc />
@@ -26,6 +38,7 @@ public class EngineIOSessionStore : IEngineIOSessionStore
         var sid = _idGenerator.Generate();
         var session = new EngineIOSession(sid, version, transport);
         _sessions.TryAdd(sid, session);
+        _logger.LogDebug("Engine.IO session created: sid={Sid}, version={Version}, transport={Transport}", sid, version, transport);
         return session;
     }
 
@@ -42,6 +55,7 @@ public class EngineIOSessionStore : IEngineIOSessionStore
         if (_sessions.TryRemove(sid, out var session))
         {
             session.Dispose();
+            _logger.LogDebug("Engine.IO session removed: sid={Sid}", sid);
             return true;
         }
         return false;

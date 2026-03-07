@@ -4,6 +4,8 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Ave.Extensions.SocketIO.Server.EngineIO.Codec;
 
 namespace Ave.Extensions.SocketIO.Server.EngineIO.Transport;
@@ -15,14 +17,24 @@ public class PollingTransportHandler : IPollingTransportHandler
 {
     private readonly IPayloadCodec _v3Codec;
     private readonly IPayloadCodec _v4Codec;
+    private readonly ILogger<PollingTransportHandler> _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PollingTransportHandler"/> class.
     /// </summary>
     public PollingTransportHandler(EngineIO3PayloadCodec v3Codec, EngineIO4PayloadCodec v4Codec)
+        : this(v3Codec, v4Codec, NullLogger<PollingTransportHandler>.Instance)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="PollingTransportHandler"/> class.
+    /// </summary>
+    public PollingTransportHandler(EngineIO3PayloadCodec v3Codec, EngineIO4PayloadCodec v4Codec, ILogger<PollingTransportHandler> logger)
     {
         _v3Codec = v3Codec;
         _v4Codec = v4Codec;
+        _logger = logger;
     }
 
     /// <inheritdoc />
@@ -36,6 +48,7 @@ public class PollingTransportHandler : IPollingTransportHandler
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
 
             var messages = await session.DrainAsync(linkedCts.Token).ConfigureAwait(false);
+            _logger.LogDebug("Polling GET drained {Count} messages for session {Sid}", messages.Length, session.Sid);
 
             if (messages.Length == 0)
             {
@@ -71,6 +84,7 @@ public class PollingTransportHandler : IPollingTransportHandler
         if (!string.IsNullOrEmpty(body))
         {
             var messages = codec.Decode(body);
+            _logger.LogDebug("Polling POST received messages for session {Sid}", session.Sid);
             foreach (var message in messages)
             {
                 await session.ReceiveAsync(message).ConfigureAwait(false);
