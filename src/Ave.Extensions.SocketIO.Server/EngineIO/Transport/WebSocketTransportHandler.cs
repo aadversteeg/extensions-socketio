@@ -3,6 +3,7 @@ using System.IO;
 using System.Net.WebSockets;
 using System.Text;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Ave.Extensions.SocketIO.Protocol;
@@ -13,8 +14,24 @@ namespace Ave.Extensions.SocketIO.Server.EngineIO.Transport;
 /// <summary>
 /// Handles WebSocket transport for Engine.IO sessions.
 /// </summary>
+/// <remarks>
+/// The receive loop is split in two: a PUMP that does nothing but read frames, and a per-connection
+/// DISPATCHER task that runs the application handler chain one message at a time. Engine.IO control
+/// frames ("2" ping / "3" pong) are handled by the pump itself, so the heartbeat can never end up
+/// queued behind an application handler — a single slow handler used to stall the whole connection's
+/// dispatch, which meant pongs arriving on time were not processed and the peer was killed for a
+/// timeout it did not cause.
+/// </remarks>
 public class WebSocketTransportHandler : IWebSocketTransportHandler
 {
+    /// <summary>
+    /// Capacity of the per-connection application-message queue. The queue is wait-to-write: a full
+    /// queue backpressures the pump rather than dropping messages, because durable envelopes ride this
+    /// path and losing one is worse than a slow connection. If it stays full past the pong budget, the
+    /// connection dies by pong timeout — which is the correct outcome for a peer we cannot keep up with.
+    /// </summary>
+    private const int AppMessageQueueCapacity = 1024;
+
     private readonly ILogger<WebSocketTransportHandler> _logger;
     private readonly WebSocketFrameCodecV3 _frameCodecV3;
     private readonly WebSocketFrameCodecV4 _frameCodecV4;
@@ -82,16 +99,30 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
         var buffer = new byte[64 * 1024];
         var frameCodec = GetFrameCodec(session.Version);
 
+        var appMessages = Channel.CreateBounded<ProtocolMessage>(
+            new BoundedChannelOptions(AppMessageQueueCapacity)
+            {
+                FullMode = BoundedChannelFullMode.Wait,
+                SingleReader = true,
+                SingleWriter = true,
+            });
+
+        // Cancelled by the dispatcher if a handler throws, so a failing handler still tears the
+        // connection down instead of leaving the pump reading into a dead queue.
+        using var loopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var dispatcher = RunDispatchLoopAsync(session, appMessages.Reader, loopCts);
+
         try
         {
-            while (webSocket.State == WebSocketState.Open && session.IsOpen && !cancellationToken.IsCancellationRequested)
+            while (webSocket.State == WebSocketState.Open && session.IsOpen && !loopCts.IsCancellationRequested)
             {
                 var result = await webSocket.ReceiveAsync(
-                    new ArraySegment<byte>(buffer), cancellationToken).ConfigureAwait(false);
+                    new ArraySegment<byte>(buffer), loopCts.Token).ConfigureAwait(false);
 
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
-                    await session.CloseAsync().ConfigureAwait(false);
+                    // The session is closed in the finally, AFTER the queue has drained: closing first
+                    // would make EngineIOSession.ReceiveAsync drop everything still queued.
                     if (webSocket.State == WebSocketState.CloseReceived)
                     {
                         await webSocket.CloseOutputAsync(
@@ -102,14 +133,10 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
 
                 if (result.MessageType == WebSocketMessageType.Text)
                 {
+                    string text;
                     if (result.EndOfMessage)
                     {
-                        var text = Encoding.UTF8.GetString(buffer, 0, result.Count);
-                        await session.ReceiveAsync(new ProtocolMessage
-                        {
-                            Type = ProtocolMessageType.Text,
-                            Text = text,
-                        }).ConfigureAwait(false);
+                        text = Encoding.UTF8.GetString(buffer, 0, result.Count);
                     }
                     else
                     {
@@ -118,15 +145,26 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
                         while (!result.EndOfMessage)
                         {
                             result = await webSocket.ReceiveAsync(
-                                new ArraySegment<byte>(buffer), cancellationToken).ConfigureAwait(false);
+                                new ArraySegment<byte>(buffer), loopCts.Token).ConfigureAwait(false);
                             ms.Write(buffer, 0, result.Count);
                         }
-                        var text = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
-                        await session.ReceiveAsync(new ProtocolMessage
-                        {
-                            Type = ProtocolMessageType.Text,
-                            Text = text,
-                        }).ConfigureAwait(false);
+                        text = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+                    }
+
+                    var message = new ProtocolMessage
+                    {
+                        Type = ProtocolMessageType.Text,
+                        Text = text,
+                    };
+
+                    if (IsHeartbeatFrame(text))
+                    {
+                        // Handled on the pump: ping/pong must never wait behind application work.
+                        await session.ReceiveAsync(message).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await appMessages.Writer.WriteAsync(message, loopCts.Token).ConfigureAwait(false);
                     }
                 }
                 else if (result.MessageType == WebSocketMessageType.Binary)
@@ -144,17 +182,17 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
                         while (!result.EndOfMessage)
                         {
                             result = await webSocket.ReceiveAsync(
-                                new ArraySegment<byte>(buffer), cancellationToken).ConfigureAwait(false);
+                                new ArraySegment<byte>(buffer), loopCts.Token).ConfigureAwait(false);
                             ms.Write(buffer, 0, result.Count);
                         }
                         raw = ms.ToArray();
                     }
                     var data = frameCodec.ReadFrame(raw);
-                    await session.ReceiveAsync(new ProtocolMessage
+                    await appMessages.Writer.WriteAsync(new ProtocolMessage
                     {
                         Type = ProtocolMessageType.Bytes,
                         Bytes = data,
-                    }).ConfigureAwait(false);
+                    }, loopCts.Token).ConfigureAwait(false);
                 }
             }
         }
@@ -164,14 +202,68 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
         }
         catch (OperationCanceledException)
         {
-            // Expected on shutdown
+            // Expected on shutdown, and on a handler failure that cancelled the loop.
         }
         finally
         {
-            if (session.IsOpen)
+            appMessages.Writer.TryComplete();
+
+            try
             {
-                await session.CloseAsync().ConfigureAwait(false);
+                // Awaited, never abandoned: the dispatcher owns the tail of the queue and a handler
+                // failure surfaces here, the same way it used to surface out of the pump.
+                await dispatcher.ConfigureAwait(false);
             }
+            finally
+            {
+                if (session.IsOpen)
+                {
+                    await session.CloseAsync().ConfigureAwait(false);
+                }
+            }
+        }
+    }
+
+    /// <summary>Engine.IO ping ("2") and pong ("3") packets, which carry no payload.</summary>
+    private static bool IsHeartbeatFrame(string text) => text == "2" || text == "3";
+
+    /// <summary>
+    /// Drains the application-message queue serially — one message at a time, in arrival order — so the
+    /// ordering guarantees the single-threaded pump used to provide are unchanged.
+    /// </summary>
+    private async Task RunDispatchLoopAsync(
+        IEngineIOSession session,
+        ChannelReader<ProtocolMessage> reader,
+        CancellationTokenSource loopCts)
+    {
+        try
+        {
+            while (await reader.WaitToReadAsync(loopCts.Token).ConfigureAwait(false))
+            {
+                while (reader.TryRead(out var message))
+                {
+                    await session.ReceiveAsync(message).ConfigureAwait(false);
+
+                    if (!session.IsOpen)
+                    {
+                        // A handler closed the session (Engine.IO "1", socket.io disconnect). The pump is
+                        // parked in ReceiveAsync and would otherwise sit there until the peer happens to
+                        // send another frame, so wake it and let the connection tear down.
+                        loopCts.Cancel();
+                        return;
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on shutdown.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Message dispatch failed for session {Sid}", session.Sid);
+            loopCts.Cancel();
+            throw;
         }
     }
 
