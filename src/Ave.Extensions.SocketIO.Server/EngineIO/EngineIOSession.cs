@@ -13,6 +13,19 @@ namespace Ave.Extensions.SocketIO.Server.EngineIO;
 public class EngineIOSession : IEngineIOSession
 {
     private readonly ConcurrentQueue<ProtocolMessage> _sendQueue = new ConcurrentQueue<ProtocolMessage>();
+
+    /// <summary>
+    /// Serializes outbound sends for this session. Concurrent <c>SendAsync</c> calls on a single
+    /// <see cref="System.Net.WebSockets.WebSocket"/> are ILLEGAL per the API contract — the second one
+    /// throws (`already one outstanding SendAsync call`) or corrupts the frame stream — and nothing in
+    /// the type system shows that, because the senders never meet in one file. They are: the receive
+    /// pump (Engine.IO v3 answers a client ping with a pong inline), the heartbeat managers' <c>Timer</c>
+    /// threads (v4 pings), the per-connection dispatch task (application handlers emitting), and the
+    /// relay server's detached RPC ack continuations. All of them funnel through
+    /// <see cref="SendAsync(ProtocolMessage, CancellationToken)"/>, so this one gate covers every path.
+    /// </summary>
+    private readonly SemaphoreSlim _sendGate = new SemaphoreSlim(1, 1);
+
     private TaskCompletionSource<bool>? _pollTcs;
     private readonly object _pollLock = new object();
     private bool _disposed;
@@ -56,18 +69,45 @@ public class EngineIOSession : IEngineIOSession
     public Func<ProtocolMessage, CancellationToken, Task>? WebSocketSend { get; set; }
 
     /// <inheritdoc />
-    public Task SendAsync(ProtocolMessage message, CancellationToken cancellationToken)
+    public async Task SendAsync(ProtocolMessage message, CancellationToken cancellationToken)
     {
-        if (!IsOpen) return Task.CompletedTask;
+        if (_disposed || !IsOpen) return;
 
-        if (CurrentTransport == TransportProtocol.WebSocket && WebSocketSend != null)
+        try
         {
-            return WebSocketSend(message, cancellationToken);
+            await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            // The session was disposed while this send was queuing behind another one.
+            return;
         }
 
-        _sendQueue.Enqueue(message);
-        SignalPoll();
-        return Task.CompletedTask;
+        try
+        {
+            // Re-checked inside the gate: the session can close while a send waits its turn.
+            if (!IsOpen) return;
+
+            if (CurrentTransport == TransportProtocol.WebSocket && WebSocketSend != null)
+            {
+                await WebSocketSend(message, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            _sendQueue.Enqueue(message);
+            SignalPoll();
+        }
+        finally
+        {
+            try
+            {
+                _sendGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Disposed underneath us during teardown; nothing left to release.
+            }
+        }
     }
 
     /// <inheritdoc />
@@ -146,6 +186,7 @@ public class EngineIOSession : IEngineIOSession
         _disposed = true;
         IsOpen = false;
         SignalPoll();
+        _sendGate.Dispose();
     }
 
     private ProtocolMessage[] DrainQueue()
