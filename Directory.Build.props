@@ -24,9 +24,9 @@
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
     <PackageReadmeFile>README.md</PackageReadmeFile>
 
-    <!-- Version placeholder - will be replaced by build pipeline -->
-    <VersionPrefix>0.1.0</VersionPrefix>
-    <VersionSuffix>dev</VersionSuffix>
+    <!-- All three packages version in lockstep, even when only one of them changed -->
+    <VersionPrefix>0.0.3</VersionPrefix>
+    <VersionSuffix>preview.1</VersionSuffix>
   </PropertyGroup>
 
   <!-- Source Link for improved debugging experience -->
