@@ -360,11 +360,12 @@ public class WebSocketTransportHandlerTests
             new[] { "Send timeout for session sid-1 after 0.3s; closing" }, "the missed deadline is logged once");
     }
 
-    [Fact(DisplayName = "WST-011: a slow peer that keeps taking writes is not cut, however long the queue behind it")]
+    [Fact(DisplayName = "WST-011: the send deadline does not cut a slow peer that keeps taking writes, however long the queue behind it")]
     public async Task WST011()
     {
         // 40 writes of 50 ms each, all queued at once: about 2 s in total against a 1 s deadline. Each write
-        // makes progress well inside the deadline, so nothing is dropped.
+        // makes progress well inside the deadline, so nothing is dropped. No heartbeat runs here; on Engine.IO
+        // v4 the pong timeout still bounds such a queue (see SocketIOServerOptions.PingTimeout).
         const int Sends = 40;
         var logger = new ListLogger<WebSocketTransportHandler>();
         var sut = new WebSocketTransportHandler(
@@ -384,7 +385,7 @@ public class WebSocketTransportHandlerTests
         (DateTime.UtcNow - started).Should().BeGreaterThan(TimeSpan.FromMilliseconds(1000),
             "the queue must take longer than the deadline, or the test proved nothing");
 
-        session.IsOpen.Should().BeTrue("a peer that keeps making progress is not cut");
+        session.IsOpen.Should().BeTrue("the send deadline does not cut a peer that keeps making progress");
         socket.SentText.Should().HaveCount(Sends, "nothing is dropped");
         logger.Entries.Should().NotContain(e => e.Level == LogLevel.Warning);
 

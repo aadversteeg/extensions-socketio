@@ -42,8 +42,11 @@ public class EngineIOSession : IEngineIOSession
     /// <remarks>
     /// This token, with the caller's, is the only thing that ends a wait for the gate. The send deadline is
     /// armed once the gate is taken and bounds that one write: a write that misses it closes the session,
-    /// and the close releases the waiters. A peer that is slow but keeps taking writes is never cut, however
-    /// long the queue behind it.
+    /// and the close releases the waiters. So the send deadline never cuts a peer that is slow but keeps
+    /// taking writes, however long the queue behind it. The heartbeat still can: on Engine.IO v4 the server's
+    /// ping waits at this gate behind the queued writes, and its pong timeout runs from the moment the ping is
+    /// queued, so a peer with more than one ping timeout of writes queued ahead of the ping is closed by the
+    /// pong timeout, even while it reads steadily.
     /// </remarks>
     private readonly CancellationTokenSource _lifetime = new CancellationTokenSource();
 

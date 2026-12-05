@@ -19,13 +19,17 @@ public class SocketIOServerOptions
 
     /// <summary>
     /// Gets or sets the ping timeout in milliseconds. Defaults to 20000.
+    /// On Engine.IO v4 the timeout runs from the moment the server queues its ping, and the ping waits behind
+    /// the writes already queued for that client, so a client with more than one ping timeout of writes queued
+    /// is closed, even when it reads steadily.
     /// </summary>
     public int PingTimeout { get; set; } = 20000;
 
     /// <summary>
     /// Gets or sets the send deadline in milliseconds: how long one write to a WebSocket client may take.
-    /// The time a send waits for its turn behind earlier writes does not count, so a client that is slow but
-    /// keeps reading is not cut, however much is queued for it. A write that misses the deadline closes that
+    /// The time a send waits for its turn behind earlier writes does not count, so the deadline does not cut a
+    /// client that is slow but keeps reading, however much is queued for it; on Engine.IO v4 the heartbeat
+    /// still does (see <see cref="PingTimeout"/>). A write that misses the deadline closes that
     /// client's session, which releases every send queued behind it, so a client that stops reading holds
     /// up its senders for one deadline at most. Zero or less disables the deadline. Defaults to 5000.
     /// </summary>

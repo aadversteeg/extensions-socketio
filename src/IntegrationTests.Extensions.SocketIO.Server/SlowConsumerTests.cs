@@ -156,7 +156,8 @@ public class SlowConsumerTests
     {
         // 40 events of 512 KB queued at once for a client that reads about 2.5 MB/s: after the socket buffers
         // fill, the burst takes seconds to deliver, several times the 1 s send deadline, while every single
-        // write takes about 0.2 s.
+        // write takes about 0.2 s. Pings far apart: on Engine.IO v4 a ping queued behind this burst would end the
+        // session by pong timeout (see SocketIOServerOptions.PingTimeout); this test is about the send deadline.
         const int Burst = 40;
         await using var helper = await StartServerAsync(o =>
         {
@@ -183,7 +184,7 @@ public class SlowConsumerTests
         (DateTime.UtcNow - started).Should().BeGreaterThan(TimeSpan.FromMilliseconds(2000),
             "the burst must take well over the send deadline, or the test proved nothing");
         b.EventCount.Should().Be(Burst, "a client that keeps reading receives every event of the burst");
-        _disconnectedAt.Should().NotContainKey("b", "a slow client that keeps making progress is not cut");
+        _disconnectedAt.Should().NotContainKey("b", "the send deadline does not cut a slow client that keeps making progress");
         SendTimeoutWarnings(helper).Should().BeEmpty("no single write missed the deadline");
     }
 
