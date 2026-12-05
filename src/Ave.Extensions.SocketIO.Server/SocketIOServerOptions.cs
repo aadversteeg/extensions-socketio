@@ -23,6 +23,14 @@ public class SocketIOServerOptions
     public int PingTimeout { get; set; } = 20000;
 
     /// <summary>
+    /// Gets or sets the send deadline in milliseconds: how long one send to a WebSocket client may take,
+    /// waiting for its turn plus writing. A send that misses it closes that client's session, so a client
+    /// that stops reading cannot hold up the senders behind it. Zero or less disables the deadline.
+    /// Defaults to 5000.
+    /// </summary>
+    public int SendTimeout { get; set; } = 5000;
+
+    /// <summary>
     /// Gets or sets the maximum payload size in bytes. Defaults to 1MB.
     /// </summary>
     public int MaxPayload { get; set; } = 1_000_000;

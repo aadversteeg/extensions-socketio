@@ -1,6 +1,8 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
 using Ave.Extensions.SocketIO.Server.Rooms;
 
 namespace Ave.Extensions.SocketIO.Server;
@@ -69,23 +71,44 @@ public class BroadcastOperator : IBroadcastOperator
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// All receivers are sent to at once and awaited together, so one slow or dead receiver delays nobody
+    /// else. A receiver whose send fails or times out is skipped (it is closed by its own session); the
+    /// broadcast still completes normally for the others. The order of events per receiver is unchanged:
+    /// the caller awaits the broadcast, and each receiver serializes its own sends.
+    /// </remarks>
     public async Task EmitAsync(string eventName, IEnumerable<object> data)
     {
-        var socketIds = ResolveTargetSocketIds();
-        foreach (var socketId in socketIds)
+        var args = data as object[] ?? data.ToArray();
+        var sends = new List<Task>();
+        foreach (var socketId in ResolveTargetSocketIds())
         {
             var socket = _namespace.GetSocket(socketId);
             if (socket != null)
             {
-                await socket.EmitAsync(eventName, data).ConfigureAwait(false);
+                sends.Add(EmitToAsync(socket, eventName, args));
             }
         }
+
+        await Task.WhenAll(sends).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
     public async Task EmitAsync(string eventName)
     {
         await EmitAsync(eventName, Enumerable.Empty<object>()).ConfigureAwait(false);
+    }
+
+    private async Task EmitToAsync(IServerSocket socket, string eventName, object[] args)
+    {
+        try
+        {
+            await socket.EmitAsync(eventName, args).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            _namespace.Logger.LogDebug(e, "Broadcast of '{Event}' to socket {SocketId} failed; skipped", eventName, socket.Id);
+        }
     }
 
     private HashSet<string> ResolveTargetSocketIds()

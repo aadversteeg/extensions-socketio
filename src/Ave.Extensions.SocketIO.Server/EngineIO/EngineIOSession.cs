@@ -4,6 +4,8 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Ave.Extensions.SocketIO.Protocol;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Ave.Extensions.SocketIO.Server.EngineIO;
 
@@ -24,11 +26,27 @@ public class EngineIOSession : IEngineIOSession
     /// relay server's detached RPC ack continuations. All of them funnel through
     /// <see cref="SendAsync(ProtocolMessage, CancellationToken)"/>, so this one gate covers every path.
     /// </summary>
+    /// <remarks>
+    /// Never disposed: a disposed <see cref="SemaphoreSlim"/> never completes the waiters already parked on
+    /// it, so disposing it on close would strand every queued sender for good. Waiters leave through
+    /// <see cref="_lifetime"/> instead.
+    /// </remarks>
     private readonly SemaphoreSlim _sendGate = new SemaphoreSlim(1, 1);
+
+    /// <summary>
+    /// Cancelled when the session closes or is disposed. Every send links it into its wait for the gate and
+    /// into its write, so a close releases all of them at once. Not disposed for the same reason as the gate:
+    /// a send may still be linking to it; it owns no timer, so there is nothing to free.
+    /// </summary>
+    private readonly CancellationTokenSource _lifetime = new CancellationTokenSource();
 
     private TaskCompletionSource<bool>? _pollTcs;
     private readonly object _pollLock = new object();
     private bool _disposed;
+    private int _shutDown;
+    private Action? _abortTransport;
+    private TimeSpan _sendTimeout = Timeout.InfiniteTimeSpan;
+    private ILogger _logger = NullLogger.Instance;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="EngineIOSession"/> class.
@@ -68,45 +86,77 @@ public class EngineIOSession : IEngineIOSession
     /// </summary>
     public Func<ProtocolMessage, CancellationToken, Task>? WebSocketSend { get; set; }
 
+    /// <summary>
+    /// Wires the WebSocket transport: the write callback, how to abort the socket when the session closes,
+    /// and the deadline for one send (wait for the gate plus the write).
+    /// </summary>
+    internal void AttachWebSocket(
+        Func<ProtocolMessage, CancellationToken, Task> send, Action abort, TimeSpan sendTimeout, ILogger logger)
+    {
+        WebSocketSend = send;
+        _abortTransport = abort;
+        _sendTimeout = sendTimeout;
+        _logger = logger;
+
+        // Closed before the transport was attached: the socket must not outlive the session.
+        if (Volatile.Read(ref _shutDown) == 1) abort();
+    }
+
     /// <inheritdoc />
+    /// <remarks>
+    /// A send on a closed session completes without writing and without an error, whether the session was
+    /// closed before the call, while the send waited for the gate, or while its write was in flight. A send
+    /// on the WebSocket transport that is not done within the send deadline closes the session and throws a
+    /// <see cref="TimeoutException"/>.
+    /// </remarks>
     public async Task SendAsync(ProtocolMessage message, CancellationToken cancellationToken)
     {
         if (_disposed || !IsOpen) return;
 
-        try
+        using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+        var sendTimeout = _sendTimeout;
+        if (sendTimeout > TimeSpan.Zero && CurrentTransport == TransportProtocol.WebSocket && WebSocketSend != null)
         {
-            await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (ObjectDisposedException)
-        {
-            // The session was disposed while this send was queuing behind another one.
-            return;
+            sendCts.CancelAfter(sendTimeout);
         }
 
+        var holdsGate = false;
         try
         {
+            await _sendGate.WaitAsync(sendCts.Token).ConfigureAwait(false);
+            holdsGate = true;
+
             // Re-checked inside the gate: the session can close while a send waits its turn.
             if (!IsOpen) return;
 
             if (CurrentTransport == TransportProtocol.WebSocket && WebSocketSend != null)
             {
-                await WebSocketSend(message, cancellationToken).ConfigureAwait(false);
+                await WebSocketSend(message, sendCts.Token).ConfigureAwait(false);
                 return;
             }
 
             _sendQueue.Enqueue(message);
             SignalPoll();
         }
+        catch (Exception) when (_lifetime.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            // Closed while this send waited or wrote. Dropped, the same as a send after the close.
+        }
+        catch (Exception) when (sendCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            // Senders queued in the same instant miss the deadline together. Only the one that closes the
+            // session reports it; for the others the session was closed while they waited.
+            if (!ShutDown()) return;
+
+            _logger.LogWarning(
+                "Send timeout for session {Sid} after {Seconds}s; closing", Sid, sendTimeout.TotalSeconds);
+            OnClose?.Invoke();
+            throw new TimeoutException(
+                $"Send to session {Sid} did not complete within {sendTimeout.TotalSeconds}s; the session was closed.");
+        }
         finally
         {
-            try
-            {
-                _sendGate.Release();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Disposed underneath us during teardown; nothing left to release.
-            }
+            if (holdsGate) _sendGate.Release();
         }
     }
 
@@ -171,11 +221,10 @@ public class EngineIOSession : IEngineIOSession
     /// <inheritdoc />
     public Task CloseAsync()
     {
-        if (!IsOpen) return Task.CompletedTask;
-
-        IsOpen = false;
-        SignalPoll();
-        OnClose?.Invoke();
+        if (ShutDown())
+        {
+            OnClose?.Invoke();
+        }
         return Task.CompletedTask;
     }
 
@@ -184,9 +233,22 @@ public class EngineIOSession : IEngineIOSession
     {
         if (_disposed) return;
         _disposed = true;
+        ShutDown();
+    }
+
+    /// <summary>
+    /// Marks the session closed, fails every sender (waiting or writing) and aborts the socket so a write
+    /// parked on a peer that stopped reading ends now. Returns true for the first caller only.
+    /// </summary>
+    private bool ShutDown()
+    {
+        if (Interlocked.Exchange(ref _shutDown, 1) == 1) return false;
+
         IsOpen = false;
+        _lifetime.Cancel();
+        _abortTransport?.Invoke();
         SignalPoll();
-        _sendGate.Dispose();
+        return true;
     }
 
     private ProtocolMessage[] DrainQueue()

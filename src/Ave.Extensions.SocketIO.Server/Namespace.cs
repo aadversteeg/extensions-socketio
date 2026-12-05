@@ -52,6 +52,9 @@ public class Namespace : INamespace
     /// <inheritdoc />
     public string Name { get; }
 
+    /// <summary>Logger shared by this namespace's sockets and broadcasts.</summary>
+    internal ILogger Logger => _logger;
+
     /// <inheritdoc />
     public void OnConnection(Func<IServerSocket, Task> handler)
     {

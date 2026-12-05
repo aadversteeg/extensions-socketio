@@ -32,7 +32,14 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
     /// </summary>
     private const int AppMessageQueueCapacity = 1024;
 
+    /// <summary>
+    /// How long the pump waits for the dispatcher to finish the queue once the connection ends, before it
+    /// closes the session anyway. A handler that never returns must not keep its own connection open.
+    /// </summary>
+    private static readonly TimeSpan DispatcherDrainTimeout = TimeSpan.FromSeconds(5);
+
     private readonly ILogger<WebSocketTransportHandler> _logger;
+    private readonly TimeSpan _sendTimeout;
     private readonly WebSocketFrameCodecV3 _frameCodecV3;
     private readonly WebSocketFrameCodecV4 _frameCodecV4;
 
@@ -43,17 +50,32 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
         ILogger<WebSocketTransportHandler> logger,
         WebSocketFrameCodecV3 frameCodecV3,
         WebSocketFrameCodecV4 frameCodecV4)
+        : this(logger, frameCodecV3, frameCodecV4, new SocketIOServerOptions())
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="WebSocketTransportHandler"/> class with the server
+    /// options, which carry the send deadline.
+    /// </summary>
+    public WebSocketTransportHandler(
+        ILogger<WebSocketTransportHandler> logger,
+        WebSocketFrameCodecV3 frameCodecV3,
+        WebSocketFrameCodecV4 frameCodecV4,
+        SocketIOServerOptions options)
     {
         _logger = logger;
         _frameCodecV3 = frameCodecV3;
         _frameCodecV4 = frameCodecV4;
+        _sendTimeout = options.SendTimeout > 0
+            ? TimeSpan.FromMilliseconds(options.SendTimeout)
+            : Timeout.InfiniteTimeSpan;
     }
 
     /// <inheritdoc />
     public async Task HandleAsync(WebSocket webSocket, IEngineIOSession session, CancellationToken cancellationToken)
     {
-        var engineSession = (EngineIOSession)session;
-        engineSession.WebSocketSend = (msg, ct) => SendWebSocketMessage(webSocket, session.Version, msg, ct);
+        AttachWebSocket(webSocket, session);
 
         await RunReceiveLoopAsync(webSocket, session, cancellationToken).ConfigureAwait(false);
     }
@@ -85,13 +107,21 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
 
         // Step 5: Complete upgrade
         session.UpgradeTransport();
-        var engineSession = (EngineIOSession)session;
-        engineSession.WebSocketSend = (msg, ct) => SendWebSocketMessage(webSocket, session.Version, msg, ct);
+        AttachWebSocket(webSocket, session);
 
         _logger.LogDebug("Transport upgraded to WebSocket for session {Sid}", session.Sid);
 
         // Continue with normal WebSocket message loop
         await RunReceiveLoopAsync(webSocket, session, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void AttachWebSocket(WebSocket webSocket, IEngineIOSession session)
+    {
+        ((EngineIOSession)session).AttachWebSocket(
+            (msg, ct) => SendWebSocketMessage(webSocket, session.Version, msg, ct),
+            webSocket.Abort,
+            _sendTimeout,
+            _logger);
     }
 
     private async Task RunReceiveLoopAsync(WebSocket webSocket, IEngineIOSession session, CancellationToken cancellationToken)
@@ -210,9 +240,25 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
 
             try
             {
-                // Awaited, never abandoned: the dispatcher owns the tail of the queue and a handler
-                // failure surfaces here, the same way it used to surface out of the pump.
-                await dispatcher.ConfigureAwait(false);
+                // The dispatcher owns the tail of the queue, so it gets the chance to deliver it before the
+                // session closes; a handler failure surfaces here, the same way it used to surface out of
+                // the pump. The wait is bounded: a handler that never returns must not keep the
+                // connection, and every sender queued on it, alive.
+                if (await WaitBoundedAsync(dispatcher, DispatcherDrainTimeout).ConfigureAwait(false))
+                {
+                    await dispatcher.ConfigureAwait(false);
+                }
+                else
+                {
+                    _logger.LogWarning(
+                        "Message dispatch for session {Sid} did not finish within {Seconds}s of the connection ending; closing",
+                        session.Sid, DispatcherDrainTimeout.TotalSeconds);
+
+                    // Still observed when it ends; the dispatcher logged a failure itself.
+                    _ = dispatcher.ContinueWith(
+                        t => _ = t.Exception, CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+                }
             }
             finally
             {
@@ -222,6 +268,15 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
                 }
             }
         }
+    }
+
+    /// <summary>True when <paramref name="task"/> completed within <paramref name="timeout"/>.</summary>
+    private static async Task<bool> WaitBoundedAsync(Task task, TimeSpan timeout)
+    {
+        using var delayCts = new CancellationTokenSource();
+        var completed = await Task.WhenAny(task, Task.Delay(timeout, delayCts.Token)).ConfigureAwait(false);
+        delayCts.Cancel();
+        return completed == task;
     }
 
     /// <summary>Engine.IO ping ("2") and pong ("3") packets, which carry no payload.</summary>
