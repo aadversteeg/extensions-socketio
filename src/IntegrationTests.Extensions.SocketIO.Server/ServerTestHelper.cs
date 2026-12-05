@@ -3,12 +3,14 @@ using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Ave.Extensions.SocketIO.Server;
+using Ave.Extensions.SocketIO.Server.EngineIO;
 using Ave.Extensions.SocketIO.Server.Middleware;
 
 namespace IntegrationTests.Extensions.SocketIO.Server;
@@ -17,10 +19,17 @@ public class ServerTestHelper : IAsyncDisposable
 {
     private readonly ListLoggerProvider _logs = new();
     private WebApplication? _app;
+    private int _inFlight;
 
     public int Port { get; private set; }
     public Uri ServerUri => new($"http://localhost:{Port}");
     public ISocketIOServer Server { get; private set; } = null!;
+
+    /// <summary>The server's Engine.IO sessions.</summary>
+    public IEngineIOSessionStore Store { get; private set; } = null!;
+
+    /// <summary>HTTP requests (WebSocket connections included) the server is still handling.</summary>
+    public int InFlight => Volatile.Read(ref _inFlight);
 
     /// <summary>Every entry the server logged at Warning or above, in order.</summary>
     public IReadOnlyList<(LogLevel Level, string Message)> Logs => _logs.Entries;
@@ -47,9 +56,22 @@ public class ServerTestHelper : IAsyncDisposable
 
         helper._app = builder.Build();
         helper._app.UseCors();
+        helper._app.Use(async (context, next) =>
+        {
+            Interlocked.Increment(ref helper._inFlight);
+            try
+            {
+                await next().ConfigureAwait(false);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref helper._inFlight);
+            }
+        });
         helper._app.UseSocketIO();
 
         helper.Server = helper._app.Services.GetRequiredService<ISocketIOServer>();
+        helper.Store = helper._app.Services.GetRequiredService<IEngineIOSessionStore>();
         configureServer?.Invoke(helper.Server);
 
         await helper._app.StartAsync().ConfigureAwait(false);

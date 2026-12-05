@@ -9,7 +9,7 @@ using System.Threading.Tasks;
 namespace IntegrationTests.Extensions.SocketIO.Server;
 
 /// <summary>
-/// A bare Engine.IO v4 / Socket.IO client on a <see cref="ClientWebSocket"/>, so a test can decide exactly
+/// A bare Engine.IO / Socket.IO client on a <see cref="ClientWebSocket"/>, so a test can decide exactly
 /// when the client stops reading. A peer that stops reading is what fills the TCP window and parks the
 /// server's write: no full client library exposes that switch.
 /// </summary>
@@ -21,6 +21,8 @@ internal sealed class RawSocketIOClient : IAsyncDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentDictionary<string, DateTime> _events = new();
     private readonly ConcurrentDictionary<string, int> _lengths = new();
+    private readonly ConcurrentQueue<string> _frames = new();
+    private readonly SemaphoreSlim _sendLock = new(1, 1);
     private volatile bool _stopReading;
     private volatile bool _disconnected;
     private Task? _readLoop;
@@ -31,13 +33,14 @@ internal sealed class RawSocketIOClient : IAsyncDisposable
     }
 
     /// <summary>
-    /// Connects, reads the Engine.IO open packet and sends the Socket.IO connect for the default namespace.
-    /// Reads nothing after that until <see cref="StartReading"/> is called.
+    /// Connects with Engine.IO version <paramref name="eio"/>, reads the open packet and, unless
+    /// <paramref name="connect"/> is false, sends the Socket.IO connect for the default namespace. Reads nothing
+    /// after that until <see cref="StartReading"/> is called.
     /// </summary>
-    public static async Task<RawSocketIOClient> ConnectAsync(int port, string name)
+    public static async Task<RawSocketIOClient> ConnectAsync(int port, string name, int eio = 4, bool connect = true)
     {
         var client = new RawSocketIOClient();
-        var uri = new Uri($"ws://127.0.0.1:{port}/socket.io/?EIO=4&transport=websocket&name={name}");
+        var uri = new Uri($"ws://127.0.0.1:{port}/socket.io/?EIO={eio}&transport=websocket&name={name}");
         await client._ws.ConnectAsync(uri, CancellationToken.None).ConfigureAwait(false);
 
         var open = await client.ReceiveTextAsync(CancellationToken.None).ConfigureAwait(false);
@@ -46,8 +49,35 @@ internal sealed class RawSocketIOClient : IAsyncDisposable
             throw new InvalidOperationException($"Expected an Engine.IO open packet, got '{open}'");
         }
 
-        await client.SendTextAsync("40").ConfigureAwait(false);
+        var sid = System.Text.RegularExpressions.Regex.Match(open, "\"sid\":\"([^\"]+)\"");
+        client.Sid = sid.Groups[1].Value;
+        if (connect) await client.SendTextAsync("40").ConfigureAwait(false);
         return client;
+    }
+
+    /// <summary>The Engine.IO session id from the open packet.</summary>
+    public string Sid { get; private set; } = string.Empty;
+
+    /// <summary>When set, the client answers the server's close frame, as a well-behaved client does.</summary>
+    public bool AnswerClose { get; set; }
+
+    /// <summary>
+    /// Every frame read, in order: an event as <c>42:label</c>, a close frame as <c>close</c>, any other frame as is.
+    /// </summary>
+    public string[] Frames => _frames.ToArray();
+
+    /// <summary>Sends a text frame; false when the connection no longer takes it.</summary>
+    public async Task<bool> TrySendAsync(string text)
+    {
+        try
+        {
+            await SendTextAsync(text).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception e) when (e is WebSocketException || e is InvalidOperationException || e is ObjectDisposedException)
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -110,7 +140,27 @@ internal sealed class RawSocketIOClient : IAsyncDisposable
             while (!_stopReading && _ws.State == WebSocketState.Open)
             {
                 var text = await ReceiveTextAsync(_cts.Token).ConfigureAwait(false);
-                if (text == null || _stopReading) return;
+                if (text == null)
+                {
+                    _frames.Enqueue("close");
+                    if (AnswerClose)
+                    {
+                        await _sendLock.WaitAsync().ConfigureAwait(false);
+                        try
+                        {
+                            await _ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            _sendLock.Release();
+                        }
+                    }
+
+                    return;
+                }
+
+                if (_stopReading) return;
+                _frames.Enqueue(text.StartsWith("42", StringComparison.Ordinal) ? "42:" + LabelOf(text) : text);
 
                 if (text == "2")
                 {
@@ -177,6 +227,17 @@ internal sealed class RawSocketIOClient : IAsyncDisposable
         }
     }
 
-    private Task SendTextAsync(string text) =>
-        _ws.SendAsync(new ArraySegment<byte>(Encoding.UTF8.GetBytes(text)), WebSocketMessageType.Text, true, CancellationToken.None);
+    /// <summary>One send at a time: the read loop answers pings while a test sends.</summary>
+    private async Task SendTextAsync(string text)
+    {
+        await _sendLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await _ws.SendAsync(new ArraySegment<byte>(Encoding.UTF8.GetBytes(text)), WebSocketMessageType.Text, true, CancellationToken.None).ConfigureAwait(false);
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
+    }
 }

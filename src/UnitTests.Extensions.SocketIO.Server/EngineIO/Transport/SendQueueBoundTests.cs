@@ -238,6 +238,138 @@ public class SendQueueBoundTests
         idle.IsOpen.Should().BeFalse("with nothing waiting the close is immediate");
     }
 
+    [Fact(DisplayName = "SQ-013: 100 000 pings on v3 behind a blocked write leave one pong waiting; released, one pong is written")]
+    public async Task SQ013()
+    {
+        const int Pings = 100_000;
+        var session = new EngineIOSession("sid-1", EngineIOVersion.V3, TransportProtocol.WebSocket);
+        using var heartbeat = new HeartbeatV3Manager(
+            new SocketIOServerOptions { PingInterval = 60_000, PingTimeout = 60_000 }, NullLogger<HeartbeatV3Manager>.Instance);
+        var pingsHandled = 0;
+        session.OnMessage = msg =>
+        {
+            if (msg.Text == "2")
+            {
+                heartbeat.HandlePing();
+                Interlocked.Increment(ref pingsHandled);
+            }
+
+            return Task.CompletedTask;
+        };
+        heartbeat.Start(session);
+        var socket = new FakeWebSocket { BlockSends = true };
+        var loop = _sut.HandleAsync(socket, session, CancellationToken.None);
+
+        await session.SendAsync("42[\"a\"]", CancellationToken.None);
+        await WaitUntilAsync(() => socket.SendsEntered == 1, 2000);
+        for (var i = 0; i < Pings; i++) socket.QueueText("2");
+        await WaitUntilAsync(() => Volatile.Read(ref pingsHandled) == Pings, 20_000);
+        Volatile.Read(ref pingsHandled).Should().Be(Pings, "every ping was handled and answered");
+
+        session.SendQueueSnapshot().Should().Be((1, 0, 0L), "one pong waits, however many pings asked for one");
+
+        socket.ReleaseSends();
+        await WaitUntilAsync(() => socket.SentText.Count == 2, 2000);
+        await Task.Delay(100);
+        socket.SentText.Should().Equal(new[] { "42[\"a\"]", "3" }, "one pong is written");
+
+        socket.QueueClose();
+        await WithTimeoutAsync(loop, 5000, "the receive loop must finish after the close frame");
+    }
+
+    [Fact(DisplayName = "SQ-014: after an orderly close began, pongs on v4 do not keep the session alive and events are not dispatched")]
+    public async Task SQ014()
+    {
+        var session = NewSession(NullLogger.Instance);
+        using var heartbeat = new HeartbeatV4Manager(
+            new SocketIOServerOptions { PingInterval = 100, PingTimeout = 300 }, NullLogger<HeartbeatV4Manager>.Instance);
+        var dispatched = 0;
+        session.OnMessage = msg =>
+        {
+            if (msg.Text == "3") heartbeat.HandlePong();
+            else Interlocked.Increment(ref dispatched);
+            return Task.CompletedTask;
+        };
+        heartbeat.Start(session);
+        var socket = new FakeWebSocket();
+        var loop = _sut.HandleAsync(socket, session, CancellationToken.None);
+        using var stop = new CancellationTokenSource();
+        var client = PeerAsync(socket, "3", stop.Token);
+
+        await Task.Delay(600);
+        session.IsOpen.Should().BeTrue("a client that answers on time stays connected");
+        Volatile.Read(ref dispatched).Should().BeGreaterThan(0, "its events are dispatched");
+
+        await session.CloseWhenSentAsync();
+        var closeBegan = DateTime.UtcNow;
+        var dispatchedAtClose = Volatile.Read(ref dispatched);
+        await WaitUntilAsync(() => !session.IsOpen, 3000);
+        var took = DateTime.UtcNow - closeBegan;
+        stop.Cancel();
+        await client;
+
+        session.IsOpen.Should().BeFalse("the pongs after the close began are not taken, so the pong timeout ends it");
+        took.Should().BeLessThan(TimeSpan.FromMilliseconds(1500), "one ping interval plus one ping timeout, and a margin");
+        socket.CloseOutputs.Should().Be(1, "the close frame was sent");
+        Volatile.Read(ref dispatched).Should().Be(dispatchedAtClose, "nothing the client sent after the close began is dispatched");
+        await WithTimeoutAsync(loop, 2000, "the pump ends with the session");
+    }
+
+    [Fact(DisplayName = "SQ-015: after an orderly close began, pings on v3 do not keep the session alive and events are not dispatched")]
+    public async Task SQ015()
+    {
+        var session = new EngineIOSession(
+            "sid-1", EngineIOVersion.V3, TransportProtocol.WebSocket, new SocketIOServerOptions(), NullLogger.Instance);
+        using var heartbeat = new HeartbeatV3Manager(
+            new SocketIOServerOptions { PingInterval = 100, PingTimeout = 300 }, NullLogger<HeartbeatV3Manager>.Instance);
+        var dispatched = 0;
+        session.OnMessage = msg =>
+        {
+            if (msg.Text == "2") heartbeat.HandlePing();
+            else Interlocked.Increment(ref dispatched);
+            return Task.CompletedTask;
+        };
+        heartbeat.Start(session);
+        var socket = new FakeWebSocket();
+        var loop = _sut.HandleAsync(socket, session, CancellationToken.None);
+        using var stop = new CancellationTokenSource();
+        var client = PeerAsync(socket, "2", stop.Token);
+
+        await Task.Delay(600);
+        session.IsOpen.Should().BeTrue("a client that pings on time stays connected");
+
+        await session.CloseWhenSentAsync();
+        var closeBegan = DateTime.UtcNow;
+        var dispatchedAtClose = Volatile.Read(ref dispatched);
+        await WaitUntilAsync(() => !session.IsOpen, 3000);
+        var took = DateTime.UtcNow - closeBegan;
+        stop.Cancel();
+        await client;
+
+        session.IsOpen.Should().BeFalse("the pings after the close began are not taken, so the ping timeout ends it");
+        took.Should().BeLessThan(TimeSpan.FromMilliseconds(1500), "one ping interval plus one ping timeout, and a margin");
+        Volatile.Read(ref dispatched).Should().Be(dispatchedAtClose, "nothing the client sent after the close began is dispatched");
+        await WithTimeoutAsync(loop, 2000, "the pump ends with the session");
+    }
+
+    /// <summary>A client that never answers the close frame: sends the heartbeat frame and an event every 50 ms.</summary>
+    private static async Task PeerAsync(FakeWebSocket socket, string heartbeatFrame, CancellationToken stop)
+    {
+        try
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                socket.QueueText(heartbeatFrame);
+                socket.QueueText("42[\"evt\"]");
+                await Task.Delay(50, stop);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // The test is done.
+        }
+    }
+
     private sealed class ThrowingLogger : ILogger
     {
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;

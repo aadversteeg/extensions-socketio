@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Concurrent;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
 using Ave.Extensions.SocketIO.Server;
+using Ave.Extensions.SocketIO.Server.EngineIO;
 
 namespace IntegrationTests.Extensions.SocketIO.Server;
 
@@ -222,12 +224,13 @@ public class SlowConsumerTests
         await WaitUntilAsync(() => _disconnectedAt.ContainsKey("a"), 5000);
         _disconnectedAt.Should().ContainKey("a", "nothing else is needed to end a client that takes nothing");
         (_disconnectedAt["a"] - connectedAt).Should().BeLessThan(TimeSpan.FromSeconds(3), "one ping interval and one ping timeout");
-        // The helper's readiness probe leaves a polling session that the heartbeat ends the same way.
-        helper.Logs.Should().Contain(e => e.Level == LogLevel.Warning && e.Message.StartsWith("Pong timeout for session", StringComparison.Ordinal));
+        // Named by its session id: the helper's readiness probe leaves a polling session that times out the same way.
+        helper.Logs.Should().Contain(e => e.Level == LogLevel.Warning && e.Message == $"Pong timeout for session {a.Sid}",
+            "it was this client's pong timeout");
         helper.Logs.Should().NotContain(e => e.Message.StartsWith("Send queue overflow", StringComparison.Ordinal));
     }
 
-    [Fact(DisplayName = "SSC-008: an event followed by DisconnectAsync(true) reaches the client, then the disconnect packet: 20 of 20")]
+    [Fact(DisplayName = "SSC-008: an event followed by DisconnectAsync(true): the event, the disconnect packet, the close frame, 20 of 20; the session ends")]
     public async Task SSC008()
     {
         const int Runs = 20;
@@ -239,6 +242,7 @@ public class SlowConsumerTests
         {
             var name = $"o{run}";
             await using var client = await RawSocketIOClient.ConnectAsync(helper.Port, name);
+            client.AnswerClose = true;
             client.StartReading();
             await WaitUntilAsync(() => _sockets.ContainsKey(name), 5000);
             _sockets.Should().ContainKey(name, "the client must have connected");
@@ -247,12 +251,138 @@ public class SlowConsumerTests
             await _sockets[name].EmitAsync("error", new object[] { "bye", payload });
             await _sockets[name].DisconnectAsync(true);
 
-            var gotEvent = await client.WaitForEventAsync("bye", TimeSpan.FromSeconds(5));
-            await WaitUntilAsync(() => client.Disconnected, 2000);
-            if (gotEvent && client.Disconnected) delivered++;
+            await WaitUntilAsync(() => client.Frames.Contains("close"), 5000);
+            var frames = client.Frames.SkipWhile(f => !f.StartsWith("40", StringComparison.Ordinal)).Skip(1).ToArray();
+            frames.Should().Equal(new[] { "42:bye", "41", "close" }, "run {0}: the event, the disconnect packet, then the close frame", run);
+            await WaitUntilAsync(() => helper.Store.Get(client.Sid) == null, 2000);
+            helper.Store.Get(client.Sid).Should().BeNull("run {0}: the session ends once the client answers the close frame", run);
+            delivered++;
         }
 
         delivered.Should().Be(Runs, "the event and the disconnect packet are written before the connection closes");
     }
 
+    [Fact(DisplayName = "SSC-009: an Engine.IO v3 client that pings in a loop and never reads holds nothing; silent, it is ended")]
+    public async Task SSC009()
+    {
+        // The writer is parked on a large message first, so every pong the flood asks for has to wait.
+        await using var helper = await StartServerAsync(o =>
+        {
+            o.PingInterval = 300;
+            o.PingTimeout = 600;
+        });
+
+        await using var a = await RawSocketIOClient.ConnectAsync(helper.Port, "a", eio: 3); // never reads
+        var pinging = true;
+        var keepAlive = Task.Run(async () =>
+        {
+            while (Volatile.Read(ref pinging) && await a.TrySendAsync("2")) await Task.Delay(100);
+        });
+        await WaitUntilAsync(() => _sockets.ContainsKey("a"), 5000);
+        _sockets.Should().ContainKey("a", "the client must have connected");
+        await _sockets["a"].EmitAsync("big", new object[] { "big", new string('x', 8 * 1024 * 1024) });
+        await Task.Delay(300);
+        var session = (EngineIOSession)helper.Store.Get(a.Sid)!;
+
+        Volatile.Write(ref pinging, false);
+        await keepAlive;
+        long pings = 0;
+        var flood = Task.Run(async () =>
+        {
+            var until = DateTime.UtcNow.AddSeconds(2);
+            while (DateTime.UtcNow < until && await a.TrySendAsync("2")) pings++;
+        });
+        var heartbeats = 0;
+        long waitingBytes = 0;
+        while (!flood.IsCompleted)
+        {
+            var snapshot = session.SendQueueSnapshot();
+            heartbeats = Math.Max(heartbeats, snapshot.Heartbeats);
+            waitingBytes = Math.Max(waitingBytes, snapshot.WaitingBytes);
+            await Task.Delay(100);
+        }
+
+        await flood;
+        pings.Should().BeGreaterThan(10_000, "the client must really have flooded, or the test proved nothing");
+        heartbeats.Should().BeLessThanOrEqualTo(1, "at most one pong waits, however many pings arrive");
+        waitingBytes.Should().Be(0, "nothing else waits: the large message is being written");
+
+        var silentAt = DateTime.UtcNow;
+        await WaitUntilAsync(() => helper.Store.Get(a.Sid) == null, 3000);
+        helper.Store.Get(a.Sid).Should().BeNull("a v3 client that stops pinging is ended by its heartbeat");
+        (DateTime.UtcNow - silentAt).Should().BeLessThan(TimeSpan.FromMilliseconds(2000), "one ping interval plus one ping timeout, and a margin");
+    }
+
+    [Theory(DisplayName = "SSC-010: after DisconnectAsync(true) a client that ignores the close frame but keeps the heartbeat going is ended; nothing of it is handled")]
+    [InlineData("v4-unsolicited-pongs")]
+    [InlineData("v3-keeps-pinging")]
+    public async Task SSC010(string mode)
+    {
+        var connections = 0;
+        var callsAfterKick = 0;
+        var kicked = false;
+        await using var helper = await ServerTestHelper.CreateAndStartAsync(
+            o =>
+            {
+                o.PingInterval = 300;
+                o.PingTimeout = 600;
+            },
+            server => server.OnConnection(socket =>
+            {
+                Interlocked.Increment(ref connections);
+                socket.On("evt", _ =>
+                {
+                    if (Volatile.Read(ref kicked)) Interlocked.Increment(ref callsAfterKick);
+                    return Task.CompletedTask;
+                });
+                _sockets["k"] = socket;
+                return Task.CompletedTask;
+            }));
+
+        var v3 = mode.StartsWith("v3", StringComparison.Ordinal);
+        await using var client = await RawSocketIOClient.ConnectAsync(helper.Port, "k", eio: v3 ? 3 : 4);
+        client.StartReading(); // reads, answers pings, never answers the close frame
+        var stop = false;
+        var heartbeat = Task.Run(async () =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                await client.TrySendAsync(v3 ? "2" : "3");
+                await Task.Delay(100);
+            }
+        });
+        await WaitUntilAsync(() => _sockets.ContainsKey("k"), 5000);
+        _sockets.Should().ContainKey("k", "the client must have connected");
+        await Task.Delay(500);
+        helper.Store.Get(client.Sid).Should().NotBeNull("the heartbeat keeps the client connected before the kick");
+
+        await _sockets["k"].EmitAsync("error", new object[] { "denied" });
+        await _sockets["k"].DisconnectAsync(true);
+        Volatile.Write(ref kicked, true);
+        var kickedAt = DateTime.UtcNow;
+
+        var reconnectSent = false;
+        while (helper.Store.Get(client.Sid) != null && DateTime.UtcNow - kickedAt < TimeSpan.FromSeconds(5))
+        {
+            await client.TrySendAsync("42[\"evt\",1]");
+            if (!reconnectSent && DateTime.UtcNow - kickedAt > TimeSpan.FromMilliseconds(300))
+            {
+                reconnectSent = await client.TrySendAsync("40");
+            }
+
+            await Task.Delay(100);
+        }
+
+        var took = DateTime.UtcNow - kickedAt;
+        Volatile.Write(ref stop, true);
+        await heartbeat;
+        helper.Store.Get(client.Sid).Should().BeNull("the session ends although the client keeps its heartbeat going");
+        took.Should().BeLessThan(TimeSpan.FromMilliseconds(2500), "within one ping interval plus one ping timeout, and a margin");
+        client.Frames.Should().Contain("close", "the close frame was sent");
+        reconnectSent.Should().BeTrue("the client tried to connect again, or the test proved nothing");
+        Volatile.Read(ref callsAfterKick).Should().Be(0, "nothing the client sent after the kick was handled");
+        Volatile.Read(ref connections).Should().Be(1, "a second connect after the kick does not run the connection handler");
+        await WaitUntilAsync(() => helper.InFlight == 0, 2000);
+        helper.InFlight.Should().Be(0, "the connection's request has ended");
+    }
 }
