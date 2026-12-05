@@ -20,7 +20,8 @@ public class SocketIOServerOptions
     /// <summary>
     /// Gets or sets the ping timeout in milliseconds. Defaults to 20000.
     /// Pings and pongs go ahead of the messages still queued for a client; the message being written and what the
-    /// transport has already buffered go first. A client that does not take those within one ping timeout is closed.
+    /// transport has already buffered go first. On Engine.IO v4 a client that does not take those within one ping
+    /// timeout is closed; on v3 the client's own pings decide.
     /// A client that takes nothing at all is closed by the ping timeout on Engine.IO v4; an Engine.IO v3 client that
     /// keeps pinging without reading is ended only when its queue passes <see cref="MaxSendQueueBytes"/>.
     /// </summary>

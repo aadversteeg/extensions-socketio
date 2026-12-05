@@ -121,7 +121,10 @@ public interface IServerSocket
 
     /// <summary>
     /// Disconnects this socket: sends the client the disconnect packet. With <paramref name="close"/> the whole
-    /// connection closes too, after what was sent before and the disconnect packet have been written.
+    /// connection closes too, after what was sent before and the disconnect packet have been written, within a
+    /// budget: from then on the client's heartbeat answers are not taken, so the heartbeat ends the connection after
+    /// at least one ping timeout and at most one ping interval plus one ping timeout. A client that has not taken
+    /// everything by then is cut, and the rest is lost.
     /// </summary>
     Task DisconnectAsync(bool close = false);
 }

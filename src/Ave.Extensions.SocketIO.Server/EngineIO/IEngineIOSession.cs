@@ -91,11 +91,12 @@ public interface IEngineIOSession : IDisposable
     Task CloseAsync();
 
     /// <summary>
-    /// Closes the session once everything queued before this call has been written. From this call on nothing more is
-    /// queued and nothing more is taken from the client: its messages are dropped, heartbeat frames included. On the
-    /// WebSocket transport the close frame follows the last message. The session ends when the client answers the
-    /// close frame, when the connection drops, or by the heartbeat at the latest, about one ping interval plus one ping
-    /// timeout after this call; what is still queued must be written within that time.
+    /// Closes the session once everything queued before this call has been written. From this call on no more data is
+    /// queued (the server's own ping still goes out) and nothing more is taken from the client: its messages are
+    /// dropped, heartbeat frames included. On the WebSocket transport the close frame follows the last message. The
+    /// session ends when the client answers the close frame, when the connection drops, or by the heartbeat at the
+    /// latest, at least one ping timeout and at most one ping interval plus one ping timeout after this call. Only one
+    /// ping timeout is sure for writing what is still queued; what is not written by then is lost.
     /// </summary>
     Task CloseWhenSentAsync();
 }

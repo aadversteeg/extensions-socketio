@@ -193,7 +193,7 @@ public class ServerSocket : IServerSocket
     /// <inheritdoc />
     /// <remarks>
     /// With <paramref name="close"/> the connection closes once what was sent before, and the disconnect packet,
-    /// have been written; it does not drop them.
+    /// have been written, or when the heartbeat ends it (see <see cref="IEngineIOSession.CloseWhenSentAsync"/>).
     /// </remarks>
     public async Task DisconnectAsync(bool close)
     {
