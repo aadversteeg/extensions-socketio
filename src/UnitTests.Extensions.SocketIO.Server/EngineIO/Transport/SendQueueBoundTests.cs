@@ -376,6 +376,25 @@ public class SendQueueBoundTests
             logger.Entries.Where(e => e.Level == LogLevel.Error).Select(e => e.Message).ToArray();
     }
 
+    [Fact(DisplayName = "SQ-017: polling drain: one ping and one pong at most, ping first, then the data; a lone pong is handed out")]
+    public async Task SQ017()
+    {
+        var queue = new SendQueue(100);
+        foreach (var text in new[] { "3", "2", "2", "42[\"a\"]" })
+        {
+            queue.Add(new[] { new ProtocolMessage { Type = ProtocolMessageType.Text, Text = text } }, out _);
+        }
+
+        var drained = await queue.DrainAsync(CancellationToken.None, out _);
+        drained.Select(m => m.Text).Should().Equal(new[] { "2", "3", "42[\"a\"]" },
+            "the second ping finds one waiting; ping and pong each keep their place, both ahead of the data");
+
+        queue.Add(new[] { new ProtocolMessage { Type = ProtocolMessageType.Text, Text = "3" } }, out _);
+        var alone = queue.DrainAsync(CancellationToken.None, out _);
+        alone.IsCompleted.Should().BeTrue("a pong with no data behind it is handed out at once");
+        (await alone).Select(m => m.Text).Should().Equal("3");
+    }
+
     /// <summary>A client that never answers the close frame: sends the heartbeat frame and an event every 50 ms.</summary>
     private static async Task PeerAsync(FakeWebSocket socket, string heartbeatFrame, CancellationToken stop)
     {
