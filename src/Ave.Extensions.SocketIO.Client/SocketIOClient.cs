@@ -69,7 +69,10 @@ public class SocketIOClient : ISocketIOClient, IInternalSocketIOClient
     {
     }
 
-    int IInternalSocketIOClient.PacketId => _packetId;
+    int IInternalSocketIOClient.PacketId
+    {
+        get { lock (_ackHandlerLock) { return _packetId; } }
+    }
 
     /// <inheritdoc />
     public bool Connected { get; private set; }
@@ -91,7 +94,10 @@ public class SocketIOClient : ISocketIOClient, IInternalSocketIOClient
         }
     }
 
-    int IInternalSocketIOClient.AckHandlerCount => _ackHandlers.Count;
+    int IInternalSocketIOClient.AckHandlerCount
+    {
+        get { lock (_ackHandlerLock) { return _ackHandlers.Count; } }
+    }
 
     /// <inheritdoc />
     public SocketIOClientOptions Options { get; }
@@ -535,8 +541,13 @@ public class SocketIOClient : ISocketIOClient, IInternalSocketIOClient
             Connected = false;
         }
         Id = null;
-        _packetId = 0;
-        _ackHandlers.Clear();
+
+        // Under the lock: an acked emit or an ack arriving at the same time writes the same dictionary.
+        lock (_ackHandlerLock)
+        {
+            _packetId = 0;
+            _ackHandlers.Clear();
+        }
         _eventRunner.RunInBackground(OnDisconnected, this, reason);
         _session?.Unsubscribe(this);
         var isNormalDisconnected =
