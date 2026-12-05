@@ -37,7 +37,19 @@ public class WebSocketAdapter : ProtocolAdapter, IWebSocketAdapter, IDisposable
     /// the pump/dispatch split the senders are: the pump (pong, from the heartbeat fast path), the
     /// dispatcher (acks emitted by application handlers), and any application thread calling emit.
     /// </summary>
+    /// <remarks>
+    /// Never disposed: a disposed <see cref="SemaphoreSlim"/> never completes the waiters already parked on
+    /// it, so disposing it would strand every queued send for good. Waiters leave through
+    /// <see cref="_lifetime"/> instead.
+    /// </remarks>
     private readonly SemaphoreSlim _sendGate = new SemaphoreSlim(1, 1);
+
+    /// <summary>
+    /// Cancelled by <see cref="Dispose"/>. Every send links it into its wait for the gate and into its write,
+    /// so disposing releases all of them at once. Not disposed for the same reason as the gate; it owns no
+    /// timer, so there is nothing to free.
+    /// </summary>
+    private readonly CancellationTokenSource _lifetime = new CancellationTokenSource();
 
     private bool _disposed;
 
@@ -180,42 +192,40 @@ public class WebSocketAdapter : ProtocolAdapter, IWebSocketAdapter, IDisposable
             throw new ArgumentNullException();
         }
 
-        try
-        {
-            await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (ObjectDisposedException)
-        {
-            // Disposed while this send was queuing behind another one.
-            return;
-        }
+        if (_disposed) return;
 
+        using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+        var holdsGate = false;
         try
         {
+            await _sendGate.WaitAsync(sendCts.Token).ConfigureAwait(false);
+            holdsGate = true;
+
+            // Re-checked inside the gate: a send can be handed the gate by the write that dispose just
+            // cancelled, before its own cancellation lands.
+            if (_lifetime.IsCancellationRequested) return;
+
             _logger.LogDebug("Sending {type} message...", message.Type);
             if (message.Type == ProtocolMessageType.Text)
             {
                 var data = Encoding.UTF8.GetBytes(message.Text!);
-                await _clientAdapter.SendAsync(data, WebSocketMessageType.Text, cancellationToken).ConfigureAwait(false);
+                await _clientAdapter.SendAsync(data, WebSocketMessageType.Text, sendCts.Token).ConfigureAwait(false);
             }
             else
             {
                 await _clientAdapter
-                    .SendAsync(message.Bytes!, WebSocketMessageType.Binary, cancellationToken)
+                    .SendAsync(message.Bytes!, WebSocketMessageType.Binary, sendCts.Token)
                     .ConfigureAwait(false);
             }
             _logger.LogDebug("Sent {type} message.", message.Type);
         }
+        catch (Exception) when (_lifetime.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            // Disposed while this send waited or wrote. Dropped, the same as a send after dispose.
+        }
         finally
         {
-            try
-            {
-                _sendGate.Release();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Disposed underneath us during teardown; nothing left to release.
-            }
+            if (holdsGate) _sendGate.Release();
         }
     }
 
@@ -229,8 +239,8 @@ public class WebSocketAdapter : ProtocolAdapter, IWebSocketAdapter, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _lifetime.Cancel();
         _receiveCancellationTokenSource.Cancel();
         _receiveCancellationTokenSource.Dispose();
-        _sendGate.Dispose();
     }
 }

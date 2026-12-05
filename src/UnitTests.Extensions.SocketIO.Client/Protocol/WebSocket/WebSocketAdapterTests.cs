@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -138,5 +139,36 @@ public class WebSocketAdapterTests : IDisposable
         var act = () => adapter.Dispose();
 
         act.Should().NotThrow();
+    }
+
+    [Fact(DisplayName = "WSA-008: Dispose completes every send queued behind a blocked write")]
+    public async Task WSA008()
+    {
+        const int Waiters = 40;
+
+        // A write that parks until it is cancelled: a server that has stopped reading.
+        var writes = 0;
+        _mockClientAdapter.Setup(c => c.SendAsync(It.IsAny<byte[]>(), It.IsAny<WebSocketMessageType>(), It.IsAny<CancellationToken>()))
+            .Returns<byte[], WebSocketMessageType, CancellationToken>((_, _, ct) =>
+            {
+                Interlocked.Increment(ref writes);
+                return Task.Delay(Timeout.Infinite, ct);
+            });
+
+        var holder = _sut.SendAsync(new ProtocolMessage { Type = ProtocolMessageType.Text, Text = "first" }, CancellationToken.None);
+        var waiters = Enumerable
+            .Range(0, Waiters)
+            .Select(i => _sut.SendAsync(new ProtocolMessage { Type = ProtocolMessageType.Text, Text = $"e{i}" }, CancellationToken.None))
+            .ToArray();
+        await Task.Delay(100);
+        waiters.Should().OnlyContain(t => !t.IsCompleted, "every other send queues behind the parked write");
+
+        _sut.Dispose();
+
+        var all = Task.WhenAll(waiters.Append(holder));
+        var completed = await Task.WhenAny(all, Task.Delay(1000));
+        completed.Should().BeSameAs(all, "a disposed adapter must release the parked write and every queued send within 1 s");
+        await all;
+        Volatile.Read(ref writes).Should().Be(1, "nothing is written after dispose");
     }
 }
