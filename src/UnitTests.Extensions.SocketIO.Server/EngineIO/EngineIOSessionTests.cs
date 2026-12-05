@@ -11,10 +11,10 @@ using FluentAssertions;
 namespace UnitTests.Extensions.SocketIO.Server.EngineIO;
 
 /// <summary>
-/// Outbound sends are serialized per session. Concurrent <c>SendAsync</c> calls on one
-/// <see cref="System.Net.WebSockets.WebSocket"/> are illegal, and this session has four independent
-/// senders — the receive pump, heartbeat <c>Timer</c> threads, the dispatch task, and the relay's
-/// detached ack continuations — none of which can see each other.
+/// Outbound sends are queued per session and written by one writer. Concurrent <c>SendAsync</c> calls on one
+/// <see cref="System.Net.WebSockets.WebSocket"/> are illegal, and this session has several independent
+/// senders — the receive pump, heartbeat <c>Timer</c> threads, the dispatch task, and application code —
+/// none of which can see each other.
 /// </summary>
 public class EngineIOSessionTests
 {
@@ -32,20 +32,20 @@ public class EngineIOSessionTests
         var overlaps = 0;
         var sent = new List<string>();
 
-        session.WebSocketSend = async (msg, _) =>
+        _ = session.AttachWriter(async (msg, _) =>
         {
             if (Interlocked.Increment(ref inSend) > 1)
             {
                 Interlocked.Increment(ref overlaps);
             }
 
-            // Force a real suspension point: without the gate, every other sender walks straight in here.
+            // Force a real suspension point: with a second writer, other sends walk straight in here.
             await Task.Yield();
             await Task.Delay(1);
 
             lock (sent) { sent.Add(msg.Text!); }
             Interlocked.Decrement(ref inSend);
-        };
+        });
 
         var sends = Enumerable
             .Range(0, Senders)
@@ -53,6 +53,8 @@ public class EngineIOSessionTests
             .ToArray();
 
         await Task.WhenAll(sends);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline) { lock (sent) { if (sent.Count == Senders) break; } await Task.Delay(10); }
 
         Volatile.Read(ref overlaps).Should().Be(0, "concurrent SendAsync on one WebSocket is illegal");
         lock (sent) { sent.Should().HaveCount(Senders, "serializing must not drop or duplicate a send"); }
@@ -67,11 +69,11 @@ public class EngineIOSessionTests
         var sendEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var received = 0;
 
-        session.WebSocketSend = async (_, __) =>
+        _ = session.AttachWriter(async (_, __) =>
         {
             sendEntered.TrySetResult(true);
             await releaseSend.Task;
-        };
+        });
         session.OnMessage = _ =>
         {
             Interlocked.Increment(ref received);
@@ -98,15 +100,18 @@ public class EngineIOSessionTests
         using var session = NewWebSocketSession();
 
         var writes = 0;
-        session.WebSocketSend = (_, __) =>
+        var writer = session.AttachWriter((_, __) =>
         {
             Interlocked.Increment(ref writes);
             return Task.CompletedTask;
-        };
+        });
 
         await session.SendAsync("41", CancellationToken.None);
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref writes) == 0 && DateTime.UtcNow < deadline) await Task.Delay(10);
         await session.CloseAsync();
         await session.SendAsync("42", CancellationToken.None);
+        await writer;
 
         Volatile.Read(ref writes).Should().Be(1, "a closed session writes nothing further");
     }

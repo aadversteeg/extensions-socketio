@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Net.WebSockets;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -14,13 +13,14 @@ using Ave.Extensions.SocketIO.Server.EngineIO;
 using Ave.Extensions.SocketIO.Server.Middleware;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
+using UnitTests.Extensions.SocketIO.Server.EngineIO;
 
 namespace UnitTests.Extensions.SocketIO.Server;
 
 /// <summary>
 /// Sending one event to many sockets: to a room (<c>To</c>) and to everyone (<c>EmitAsync</c> on the server
-/// or a namespace). All receivers are sent to at once, so one receiver that does not take its write delays
-/// nobody else; a receiver lost to its transport is skipped, any other failure reaches the caller.
+/// or a namespace). The event is serialized once and queued for every receiver; queuing never waits, so one
+/// receiver that does not take its writes delays nobody else.
 /// </summary>
 public class BroadcastOperatorTests : IDisposable
 {
@@ -40,7 +40,7 @@ public class BroadcastOperatorTests : IDisposable
 
     public void Dispose() => _provider.Dispose();
 
-    [Fact(DisplayName = "BRO-001: server.EmitAsync starts every receiver at once; stalled receivers delay nobody")]
+    [Fact(DisplayName = "BRO-001: server.EmitAsync completes at once while receivers stall; the others get the event")]
     public async Task BRO001()
     {
         var healthy = new[] { await ConnectAsync("h1"), await ConnectAsync("h2"), await ConnectAsync("h3") };
@@ -48,22 +48,21 @@ public class BroadcastOperatorTests : IDisposable
         foreach (var receiver in stalled) receiver.Stall();
 
         var emit = _server.EmitAsync("evt", new object[] { "x" });
+        emit.Status.Should().Be(TaskStatus.RanToCompletion, "a broadcast only queues; it never waits for a receiver");
 
-        // Two stalled receivers: whatever the order, a one-by-one loop never reaches the second one.
         await WaitUntilAsync(() => stalled.All(r => r.WritesEntered > 0) && healthy.All(r => r.Events.Count == 1), 1000);
-        stalled.Should().OnlyContain(r => r.WritesEntered > 0, "every receiver is sent to at once");
+        stalled.Should().OnlyContain(r => r.WritesEntered > 0, "every receiver's writer has the event");
         healthy.Should().OnlyContain(r => r.Events.Count == 1, "the healthy receivers get the event while the others stall");
-        emit.IsCompleted.Should().BeFalse("the emit waits for every receiver");
 
         foreach (var receiver in stalled) receiver.Release();
-        await WithTimeoutAsync(emit, 1000, "the emit completes once every receiver has taken its write");
+        await WaitUntilAsync(() => stalled.All(r => r.Events.Count == 1), 1000);
+        stalled.Should().OnlyContain(r => r.Events.Count == 1, "a stalled receiver gets the event once it takes it");
     }
 
-    [Fact(DisplayName = "BRO-002: a broadcast of a payload that cannot be serialized throws to the caller")]
+    [Fact(DisplayName = "BRO-002: a broadcast of a payload that cannot be serialized throws to the caller; nobody gets anything")]
     public async Task BRO002()
     {
-        await ConnectAsync("a");
-        await ConnectAsync("b");
+        var receivers = new[] { await ConnectAsync("a"), await ConnectAsync("b") };
         var loop = new SelfReference();
         loop.Self = loop;
 
@@ -71,60 +70,49 @@ public class BroadcastOperatorTests : IDisposable
         await toRoom.Should().ThrowAsync<JsonException>("a programming error is not a dead receiver");
 
         var toAll = async () => await _server.EmitAsync("evt", new object[] { loop });
-        await toAll.Should().ThrowAsync<JsonException>("emit to everyone fans out the same way");
-    }
+        await toAll.Should().ThrowAsync<JsonException>("emit to everyone serializes the same way");
 
-    [Fact(DisplayName = "BRO-003: a failure that is not the transport's reaches the caller after every send has completed")]
-    public async Task BRO003()
-    {
-        var failing = await ConnectAsync("failing");
-        var slow = await ConnectAsync("slow");
-        failing.FailWith(new InvalidOperationException("boom"));
-        slow.Stall();
-
-        var emit = _server.To(Room).EmitAsync("evt", new object[] { "x" });
-        await WaitUntilAsync(() => slow.WritesEntered > 0, 1000);
         await Task.Delay(100);
-        emit.IsCompleted.Should().BeFalse("the broadcast waits for every receiver before it reports a failure");
-
-        slow.Release();
-        var act = async () => await WithTimeoutAsync(emit, 1000, "the broadcast completes once every send has");
-        await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("boom");
-        slow.Events.Should().ContainSingle("the other receiver still got the event");
+        receivers.Should().OnlyContain(r => r.WritesEntered == 0, "the payload fails before any receiver gets it");
     }
 
-    [Fact(DisplayName = "BRO-004: receivers lost to their transport are skipped; the broadcast completes for the others")]
-    public async Task BRO004()
+    [Fact(DisplayName = "BRO-005: a receiver whose write fails is closed; the broadcast completes and the others get the event")]
+    public async Task BRO005()
     {
-        var failures = new Exception[]
-        {
-            new TimeoutException(),
-            new OperationCanceledException(),
-            new WebSocketException(),
-            new IOException(),
-            new ObjectDisposedException("socket"),
-        };
-        var lost = new List<Receiver>();
-        for (var i = 0; i < failures.Length; i++)
-        {
-            var receiver = await ConnectAsync($"lost{i}");
-            receiver.FailWith(failures[i]);
-            lost.Add(receiver);
-        }
+        var broken = await ConnectAsync("broken");
         var healthy = await ConnectAsync("healthy");
+        broken.FailWith(new IOException("connection reset"));
 
         await WithTimeoutAsync(_server.To(Room).EmitAsync("evt", new object[] { "x" }), 1000,
-            "transport failures do not fail the broadcast");
-        await WithTimeoutAsync(_server.EmitAsync("evt", new object[] { "y" }), 1000,
-            "nor the emit to everyone");
-        healthy.Events.Should().HaveCount(2);
+            "a broadcast does not wait for the write");
+        await WaitUntilAsync(() => !broken.Session.IsOpen && healthy.Events.Count == 1, 1000);
+
+        broken.Session.IsOpen.Should().BeFalse("a failed write closes that receiver's session");
+        healthy.Events.Should().ContainSingle("the other receiver still got the event");
+    }
+
+    [Fact(DisplayName = "BRO-006: a broadcast serializes once; every receiver is written the same messages")]
+    public async Task BRO006()
+    {
+        var receivers = new[] { await ConnectAsync("a"), await ConnectAsync("b"), await ConnectAsync("c") };
+
+        await _server.To(Room).EmitAsync("evt", new object[] { "x", new byte[] { 1, 2, 3 } });
+        await WaitUntilAsync(() => receivers.All(r => r.Written.Count == 2), 1000);
+
+        receivers.Should().OnlyContain(r => r.Written.Count == 2, "the text message and its attachment");
+        foreach (var receiver in receivers.Skip(1))
+        {
+            receiver.Written.Should().Equal(receivers[0].Written, ReferenceEquals, "the one serialized packet is queued for everyone");
+        }
     }
 
     private async Task<Receiver> ConnectAsync(string sid)
     {
         var receiver = new Receiver(sid);
         await _router.RouteAsync(new ConnectedMessage { Namespace = "/" }, receiver.Session, new Handshake());
-        receiver.Events.Clear(); // the CONNECT answer
+        await WaitUntilAsync(() => receiver.Written.Count == 1, 1000);
+        receiver.Written.Should().ContainSingle("the CONNECT answer is written");
+        receiver.Clear();
         return receiver;
     }
 
@@ -155,25 +143,49 @@ public class BroadcastOperatorTests : IDisposable
         private readonly TaskCompletionSource<bool> _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private volatile bool _stalled;
         private volatile Exception? _failure;
+        private readonly List<ProtocolMessage> _written = new();
+        private readonly List<string> _events = new();
         private int _writesEntered;
 
         public Receiver(string sid)
         {
             Session = new EngineIOSession(sid, EngineIOVersion.V4, TransportProtocol.WebSocket);
-            Session.WebSocketSend = async (message, _) =>
+            Session.AttachWriter(async (message, _) =>
             {
-                if (message.Text!.StartsWith("42", StringComparison.Ordinal)) Interlocked.Increment(ref _writesEntered);
+                if (message.Text?.StartsWith("4", StringComparison.Ordinal) == true
+                    && !message.Text.StartsWith("40", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref _writesEntered);
+                }
+
                 if (_failure != null) throw _failure;
                 if (_stalled) await _released.Task.ConfigureAwait(false);
-                lock (Events) { Events.Add(message.Text!); }
-            };
+                lock (_written)
+                {
+                    _written.Add(message);
+                    if (message.Text != null) _events.Add(message.Text);
+                }
+            });
         }
 
         public EngineIOSession Session { get; }
 
-        public List<string> Events { get; } = new();
+        /// <summary>Text messages written, in order.</summary>
+        public IReadOnlyList<string> Events { get { lock (_written) { return _events.ToArray(); } } }
 
-        /// <summary>Event writes started, parked ones included.</summary>
+        /// <summary>Every message written, in order.</summary>
+        public IReadOnlyList<ProtocolMessage> Written { get { lock (_written) { return _written.ToArray(); } } }
+
+        public void Clear()
+        {
+            lock (_written)
+            {
+                _written.Clear();
+                _events.Clear();
+            }
+        }
+
+        /// <summary>Packet writes started other than the CONNECT answer, parked ones included.</summary>
         public int WritesEntered => Volatile.Read(ref _writesEntered);
 
         /// <summary>Writes park until <see cref="Release"/>: a peer that stopped reading.</summary>

@@ -130,7 +130,10 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
 
         try
         {
-            while (webSocket.State == WebSocketState.Open && session.IsOpen && !loopCts.IsCancellationRequested)
+            // Reading goes on after an orderly close sent its close frame (CloseSent): the session ends when the peer
+            // answers it, so what was written before it is not cut off.
+            while ((webSocket.State == WebSocketState.Open || webSocket.State == WebSocketState.CloseSent)
+                   && session.IsOpen && !loopCts.IsCancellationRequested)
             {
                 var result = await webSocket.ReceiveAsync(
                     new ArraySegment<byte>(buffer), loopCts.Token).ConfigureAwait(false);

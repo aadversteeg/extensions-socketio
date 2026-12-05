@@ -214,33 +214,32 @@ public class WebSocketTransportHandlerTests
         session.IsOpen.Should().BeFalse("a failed dispatch closes the session, as it did when the pump ran handlers");
     }
 
-    [Fact(DisplayName = "WST-005: closing the session completes every sender queued behind a blocked write; the pump ends")]
+    [Fact(DisplayName = "WST-005: closing the session with a write parked and sends waiting ends the writer and the pump; nothing is written after")]
     public async Task WST005()
     {
-        const int Waiters = 40;
+        const int Waiting = 40;
 
         var session = NewSession();
         session.OnClose = session.Dispose; // what the session store does when a session closes
         var socket = new FakeWebSocket { BlockSends = true };
         var loop = _sut.HandleAsync(socket, session, CancellationToken.None);
 
-        var holder = session.SendAsync("42[\"first\"]", CancellationToken.None);
-        await WaitUntilAsync(() => socket.SendsEntered == 1, 2000);
-        socket.SendsEntered.Should().Be(1, "the first write must be parked on the stalled socket");
-
-        var waiters = Enumerable
-            .Range(0, Waiters)
+        var sends = Enumerable
+            .Range(0, Waiting + 1)
             .Select(i => session.SendAsync($"42[\"e{i}\"]", CancellationToken.None))
             .ToArray();
-        await Task.Delay(100);
-        waiters.Should().OnlyContain(t => !t.IsCompleted, "every other sender queues behind the parked write");
+        sends.Should().OnlyContain(t => t.Status == TaskStatus.RanToCompletion, "a send never waits for the client");
+        await WaitUntilAsync(() => socket.SendsEntered == 1, 2000);
+        socket.SendsEntered.Should().Be(1, "the first write is parked on the stalled socket, the others wait in the queue");
 
         await session.CloseAsync();
 
-        await WithTimeoutAsync(Task.WhenAll(waiters.Append(holder)), 1000,
-            "a closed session must release the parked write and every queued sender within 1 s");
-        await WithTimeoutAsync(loop, 1000, "the receive pump must end once its session is closed");
+        await WithTimeoutAsync(loop, 1000, "the receive pump and the writer must end once their session is closed");
+        socket.ReleaseSends();
+        await session.SendAsync("42[\"late\"]", CancellationToken.None);
+        await Task.Delay(100);
         socket.SendsEntered.Should().Be(1, "nothing is written after the close");
+        socket.SentText.Should().BeEmpty("the parked write was aborted and what waited was dropped");
     }
 
     [Fact(DisplayName = "WST-006: a handler that never returns does not keep the connection from closing")]
@@ -268,125 +267,31 @@ public class WebSocketTransportHandlerTests
         never.TrySetResult(true);
     }
 
-    [Fact(DisplayName = "WST-007: a send that misses the deadline closes the session and throws; the senders behind it complete")]
-    public async Task WST007()
-    {
-        var logger = new ListLogger<WebSocketTransportHandler>();
-        var sut = new WebSocketTransportHandler(
-            logger, new WebSocketFrameCodecV3(), new WebSocketFrameCodecV4(),
-            new SocketIOServerOptions { SendTimeout = 300 });
-
-        var session = NewSession();
-        var socket = new FakeWebSocket { BlockSends = true };
-        var loop = sut.HandleAsync(socket, session, CancellationToken.None);
-
-        var started = DateTime.UtcNow;
-        var holder = session.SendAsync("42[\"first\"]", CancellationToken.None);
-        await WaitUntilAsync(() => socket.SendsEntered == 1, 2000);
-        var sends = Enumerable
-            .Range(0, 5)
-            .Select(i => session.SendAsync($"42[\"e{i}\"]", CancellationToken.None))
-            .Prepend(holder)
-            .ToArray();
-
-        var all = Task.WhenAll(sends);
-        var completed = await Task.WhenAny(all, Task.Delay(2000));
-        completed.Should().BeSameAs(all, "every send is bounded by the deadline");
-        (DateTime.UtcNow - started).Should().BeLessThan(TimeSpan.FromMilliseconds(1500), "the deadline is 300 ms");
-
-        // The deadline bounds the write in flight: the holder misses it and reports it; the senders behind it
-        // were waiting for the gate when the session closed.
-        holder.IsFaulted.Should().BeTrue("the sender whose write missed the deadline reports it");
-        sends.Count(t => t.IsFaulted && t.Exception!.InnerException is TimeoutException).Should().Be(1,
-            "exactly one sender reports the missed deadline");
-        sends.Count(t => t.Status == TaskStatus.RanToCompletion).Should().Be(sends.Length - 1,
-            "the others complete quietly, as on any closed session");
-        session.IsOpen.Should().BeFalse("a missed deadline closes the session");
-        await WithTimeoutAsync(loop, 1000, "the receive pump ends with its session");
-        logger.Entries.Where(e => e.Level == LogLevel.Warning).Select(e => e.Message).Should().Equal(
-            new[] { "Send timeout for session sid-1 after 0.3s; closing" }, "one warning per closed session");
-    }
-
-    [Fact(DisplayName = "WST-008: the send deadline defaults to 5 s")]
-    public void WST008()
-    {
-        new SocketIOServerOptions().SendTimeout.Should().Be(5000);
-    }
-
-    [Fact(DisplayName = "WST-009: the send deadline configured through AddSocketIO reaches the transport")]
-    public async Task WST009()
-    {
-        using var provider = new ServiceCollection()
-            .AddSocketIO(o => o.SendTimeout = 300)
-            .BuildServiceProvider();
-        var sut = provider.GetRequiredService<IWebSocketTransportHandler>();
-
-        var session = NewSession();
-        var socket = new FakeWebSocket { BlockSends = true };
-        var loop = sut.HandleAsync(socket, session, CancellationToken.None);
-
-        var send = async () => await WithTimeoutAsync(
-            session.SendAsync("42[\"first\"]", CancellationToken.None), 2000, "the configured deadline applies");
-        await send.Should().ThrowAsync<TimeoutException>();
-        await WithTimeoutAsync(loop, 1000, "the receive pump ends with its session");
-    }
-
-    [Fact(DisplayName = "WST-010: the sender whose write missed the deadline reports it, also when the pump closed the session first")]
-    public async Task WST010()
-    {
-        var logger = new ListLogger<WebSocketTransportHandler>();
-        var sut = new WebSocketTransportHandler(
-            logger, new WebSocketFrameCodecV3(), new WebSocketFrameCodecV4(),
-            new SocketIOServerOptions { SendTimeout = 300 });
-
-        var session = NewSession();
-        var closes = 0;
-        session.OnClose = () => Interlocked.Increment(ref closes);
-
-        // A real socket leaves the order to chance; this one fixes it to the common case: the cancelled write
-        // aborts the socket, the pump's read fails at once and the pump closes the session, all before the
-        // write's own exception reaches the sender.
-        var socket = new FakeWebSocket { BlockSends = true };
-        socket.OnSendCancelled = () => WaitUntilAsync(() => !session.IsOpen, 2000);
-        var loop = sut.HandleAsync(socket, session, CancellationToken.None);
-
-        var send = async () => await WithTimeoutAsync(
-            session.SendAsync("42[\"first\"]", CancellationToken.None), 2000, "the send is bounded by the deadline");
-        await send.Should().ThrowAsync<TimeoutException>();
-
-        await WithTimeoutAsync(loop, 1000, "the receive pump ends with its session");
-        Volatile.Read(ref closes).Should().Be(1, "the session is closed once");
-        logger.Entries.Where(e => e.Level == LogLevel.Warning).Select(e => e.Message).Should().Equal(
-            new[] { "Send timeout for session sid-1 after 0.3s; closing" }, "the missed deadline is logged once");
-    }
-
-    [Fact(DisplayName = "WST-011: the send deadline does not cut a slow peer that keeps taking writes, however long the queue behind it")]
+    [Fact(DisplayName = "WST-011: a slow peer that keeps taking writes gets a long queue whole")]
     public async Task WST011()
     {
-        // 40 writes of 50 ms each, all queued at once: about 2 s in total against a 1 s deadline. Each write
-        // makes progress well inside the deadline, so nothing is dropped. No heartbeat runs here; on Engine.IO
-        // v4 the pong timeout still bounds such a queue (see SocketIOServerOptions.PingTimeout).
+        // 40 writes of 50 ms each, all queued at once: about 2 s in total. No heartbeat runs here; on Engine.IO v4
+        // the pong timeout bounds one write, not the queue (see SocketIOServerOptions.PingTimeout).
         const int Sends = 40;
         var logger = new ListLogger<WebSocketTransportHandler>();
-        var sut = new WebSocketTransportHandler(
-            logger, new WebSocketFrameCodecV3(), new WebSocketFrameCodecV4(),
-            new SocketIOServerOptions { SendTimeout = 1000 });
+        var sut = new WebSocketTransportHandler(logger, new WebSocketFrameCodecV3(), new WebSocketFrameCodecV4());
 
         var session = NewSession();
         var socket = new FakeWebSocket { SendDelay = TimeSpan.FromMilliseconds(50) };
         var loop = sut.HandleAsync(socket, session, CancellationToken.None);
 
         var started = DateTime.UtcNow;
-        var sends = Enumerable
-            .Range(0, Sends)
-            .Select(i => session.SendAsync($"42[\"e{i}\"]", CancellationToken.None))
-            .ToArray();
-        await WithTimeoutAsync(Task.WhenAll(sends), 20_000, "every send completes");
-        (DateTime.UtcNow - started).Should().BeGreaterThan(TimeSpan.FromMilliseconds(1000),
-            "the queue must take longer than the deadline, or the test proved nothing");
+        for (var i = 0; i < Sends; i++)
+        {
+            await session.SendAsync($"42[\"e{i}\"]", CancellationToken.None);
+        }
 
-        session.IsOpen.Should().BeTrue("the send deadline does not cut a peer that keeps making progress");
-        socket.SentText.Should().HaveCount(Sends, "nothing is dropped");
+        await WaitUntilAsync(() => socket.SentText.Count == Sends, 20_000);
+        (DateTime.UtcNow - started).Should().BeGreaterThan(TimeSpan.FromMilliseconds(1000),
+            "the queue must take a while to write, or the test proved nothing");
+
+        session.IsOpen.Should().BeTrue("nothing cuts a peer that keeps making progress");
+        socket.SentText.Should().Equal(Enumerable.Range(0, Sends).Select(i => $"42[\"e{i}\"]"), "nothing is dropped or reordered");
         logger.Entries.Should().NotContain(e => e.Level == LogLevel.Warning);
 
         socket.QueueClose();
@@ -445,51 +350,6 @@ public class WebSocketTransportHandlerTests
 
         await WithTimeoutAsync(loop, 1000, "the receive pump must end once its session is closed");
         socket.State.Should().Be(System.Net.WebSockets.WebSocketState.Aborted, "the close aborts the socket");
-    }
-
-    [Fact(DisplayName = "WST-014: a logger that throws on the send-timeout warning does not stop the session from closing")]
-    public async Task WST014()
-    {
-        var sut = new WebSocketTransportHandler(
-            new ThrowingLogger(), new WebSocketFrameCodecV3(), new WebSocketFrameCodecV4(),
-            new SocketIOServerOptions { SendTimeout = 300 });
-
-        var session = NewSession();
-        var closes = 0;
-        session.OnClose = () => Interlocked.Increment(ref closes);
-
-        // The pump's read stays pending after the abort, so the sender whose write missed the deadline is the
-        // one that closes the session; the pump cannot run the close callback in its place.
-        var socket = new FakeWebSocket { BlockSends = true, AbortLeavesReadPending = true };
-        using var stop = new CancellationTokenSource();
-        var loop = sut.HandleAsync(socket, session, stop.Token);
-
-        var send = session.SendAsync("42[\"first\"]", CancellationToken.None);
-        var completed = await Task.WhenAny(send, Task.Delay(2000));
-        completed.Should().BeSameAs(send, "the send is bounded by the deadline");
-        send.IsFaulted.Should().BeTrue("the sender still gets a failure");
-        session.IsOpen.Should().BeFalse("a missed deadline closes the session");
-        Volatile.Read(ref closes).Should().Be(1, "the close callback runs, so the session is unregistered");
-
-        stop.Cancel();
-        await WithTimeoutAsync(loop, 1000, "the receive pump ends");
-        Volatile.Read(ref closes).Should().Be(1, "the session is closed once");
-    }
-
-    private sealed class ThrowingLogger : ILogger<WebSocketTransportHandler>
-    {
-        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-
-        public bool IsEnabled(LogLevel logLevel) => true;
-
-        public void Log<TState>(
-            LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-        {
-            if (formatter(state, exception).StartsWith("Send timeout", StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException("logger failed");
-            }
-        }
     }
 
     private static void InterlockedMax(ref int target, int value)

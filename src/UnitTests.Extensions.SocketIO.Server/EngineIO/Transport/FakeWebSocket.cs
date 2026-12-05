@@ -17,9 +17,12 @@ internal sealed class FakeWebSocket : WebSocket
 {
     private readonly Channel<Frame> _inbound = Channel.CreateUnbounded<Frame>();
     private readonly List<string> _sentText = new();
+    private readonly List<object> _sent = new();
     private readonly TaskCompletionSource<bool> _aborted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<bool> _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private WebSocketState _state = WebSocketState.Open;
     private int _sendsEntered;
+    private int _closeOutputs;
 
     public override WebSocketCloseStatus? CloseStatus { get; }
 
@@ -35,11 +38,20 @@ internal sealed class FakeWebSocket : WebSocket
         get { lock (_sentText) { return _sentText.ToArray(); } }
     }
 
+    /// <summary>Every frame the server wrote, in order: a string for a text frame, a byte array for a binary one.</summary>
+    public IReadOnlyList<object> Sent
+    {
+        get { lock (_sentText) { return _sent.ToArray(); } }
+    }
+
     /// <summary>
-    /// When set, every write parks until the socket is aborted or the write's token is cancelled (which aborts
-    /// the socket) — a peer that has stopped reading, with the TCP window full.
+    /// When set, every write parks until <see cref="ReleaseSends"/>, or until the socket is aborted or the write's
+    /// token is cancelled (which aborts the socket) — a peer that has stopped reading, with the TCP window full.
     /// </summary>
     public bool BlockSends { get; set; }
+
+    /// <summary>When set, every write throws a <see cref="WebSocketException"/>: a connection that broke.</summary>
+    public bool FailSends { get; set; }
 
     /// <summary>
     /// When set, every write takes this long before it completes: a peer that keeps reading, slowly.
@@ -60,6 +72,9 @@ internal sealed class FakeWebSocket : WebSocket
 
     /// <summary>Number of writes that have started (blocked ones included).</summary>
     public int SendsEntered => Volatile.Read(ref _sendsEntered);
+
+    /// <summary>Lets the parked writes complete, and every later one go through.</summary>
+    public void ReleaseSends() => _released.TrySetResult(true);
 
     public void QueueText(string text) =>
         _inbound.Writer.TryWrite(new Frame(WebSocketMessageType.Text, Encoding.UTF8.GetBytes(text)));
@@ -93,9 +108,13 @@ internal sealed class FakeWebSocket : WebSocket
     public override Task CloseOutputAsync(
         WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
     {
-        _state = WebSocketState.Closed;
+        Interlocked.Increment(ref _closeOutputs);
+        _state = _state == WebSocketState.CloseReceived ? WebSocketState.Closed : WebSocketState.CloseSent;
         return Task.CompletedTask;
     }
+
+    /// <summary>Close frames the server sent.</summary>
+    public int CloseOutputs => Volatile.Read(ref _closeOutputs);
 
     public override void Dispose() => _state = WebSocketState.Closed;
 
@@ -114,7 +133,7 @@ internal sealed class FakeWebSocket : WebSocket
 
         if (frame.Type == WebSocketMessageType.Close)
         {
-            _state = WebSocketState.CloseReceived;
+            _state = _state == WebSocketState.CloseSent ? WebSocketState.Closed : WebSocketState.CloseReceived;
             return new WebSocketReceiveResult(
                 0, WebSocketMessageType.Close, true, WebSocketCloseStatus.NormalClosure, string.Empty);
         }
@@ -128,21 +147,26 @@ internal sealed class FakeWebSocket : WebSocket
     {
         Interlocked.Increment(ref _sendsEntered);
 
+        if (FailSends) throw new WebSocketException(WebSocketError.ConnectionClosedPrematurely, "broken");
+
         if (BlockSends)
         {
             // Like a real socket: cancelling a write aborts the whole socket, which also fails the pending read.
             using (cancellationToken.Register(Abort))
             {
-                await _aborted.Task.ConfigureAwait(false);
+                await Task.WhenAny(_released.Task, _aborted.Task).ConfigureAwait(false);
             }
 
-            if (cancellationToken.IsCancellationRequested)
+            if (_aborted.Task.IsCompleted)
             {
-                if (OnSendCancelled != null) await OnSendCancelled().ConfigureAwait(false);
-                throw new OperationCanceledException(cancellationToken);
-            }
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    if (OnSendCancelled != null) await OnSendCancelled().ConfigureAwait(false);
+                    throw new OperationCanceledException(cancellationToken);
+                }
 
-            throw new WebSocketException(WebSocketError.InvalidState, "aborted");
+                throw new WebSocketException(WebSocketError.InvalidState, "aborted");
+            }
         }
 
         if (SendDelay > TimeSpan.Zero)
@@ -159,10 +183,18 @@ internal sealed class FakeWebSocket : WebSocket
             }
         }
 
-        if (messageType == WebSocketMessageType.Text)
+        lock (_sentText)
         {
-            var text = Encoding.UTF8.GetString(buffer.Array!, buffer.Offset, buffer.Count);
-            lock (_sentText) { _sentText.Add(text); }
+            if (messageType == WebSocketMessageType.Text)
+            {
+                var text = Encoding.UTF8.GetString(buffer.Array!, buffer.Offset, buffer.Count);
+                _sentText.Add(text);
+                _sent.Add(text);
+            }
+            else
+            {
+                _sent.Add(buffer.AsSpan().ToArray());
+            }
         }
     }
 

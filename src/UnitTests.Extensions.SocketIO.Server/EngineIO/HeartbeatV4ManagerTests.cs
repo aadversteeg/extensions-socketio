@@ -43,7 +43,7 @@ public class HeartbeatV4ManagerTests
         using var heartbeat = new HeartbeatV4Manager(options, logger);
         using var session = new EngineIOSession("sid-1", EngineIOVersion.V4, TransportProtocol.WebSocket);
         var pings = 0;
-        session.WebSocketSend = (message, _) =>
+        _ = session.AttachWriter((message, _) =>
         {
             if (message.Text == "2")
             {
@@ -51,7 +51,7 @@ public class HeartbeatV4ManagerTests
                 heartbeat.HandlePong();
             }
             return Task.CompletedTask;
-        };
+        });
 
         heartbeat.Start(session);
         await WaitUntilAsync(() => Volatile.Read(ref pings) >= 8 || !session.IsOpen, 3000);
@@ -71,7 +71,7 @@ public class HeartbeatV4ManagerTests
         using var heartbeat = new HeartbeatV4Manager(options, logger);
         using var session = new EngineIOSession("sid-1", EngineIOVersion.V4, TransportProtocol.WebSocket);
         var pings = 0;
-        session.WebSocketSend = (message, ct) =>
+        _ = session.AttachWriter((message, ct) =>
         {
             if (message.Text == "2")
             {
@@ -79,7 +79,7 @@ public class HeartbeatV4ManagerTests
                 _ = Task.Run(heartbeat.HandlePong, CancellationToken.None);
             }
             return Task.CompletedTask;
-        };
+        });
 
         heartbeat.Start(session);
         await WaitUntilAsync(() => Volatile.Read(ref pings) >= 300 || !session.IsOpen, 10_000);
@@ -97,12 +97,12 @@ public class HeartbeatV4ManagerTests
         using var heartbeat = new HeartbeatV4Manager(options, logger);
         using var session = new EngineIOSession("sid-1", EngineIOVersion.V4, TransportProtocol.WebSocket);
         var pings = 0;
-        session.WebSocketSend = (message, _) =>
+        _ = session.AttachWriter((message, _) =>
         {
             // Answers the first two pings, then goes silent.
             if (message.Text == "2" && Interlocked.Increment(ref pings) <= 2) heartbeat.HandlePong();
             return Task.CompletedTask;
-        };
+        });
 
         heartbeat.Start(session);
         await WaitUntilAsync(() => !session.IsOpen, 3000);
