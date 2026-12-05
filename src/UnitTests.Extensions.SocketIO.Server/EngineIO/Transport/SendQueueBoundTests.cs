@@ -352,6 +352,30 @@ public class SendQueueBoundTests
         await WithTimeoutAsync(loop, 2000, "the pump ends with the session");
     }
 
+    [Fact(DisplayName = "SQ-016: a close callback that throws on the overflow task or in the writer is logged at Error; the writer does not fault")]
+    public async Task SQ016()
+    {
+        var logger = new ListLogger<EngineIOSession>();
+        var overflowed = NewSession(logger, TransportProtocol.Polling);
+        overflowed.OnClose = () => throw new InvalidOperationException("close callback failed");
+        await overflowed.SendAsync(Text('a', 60), CancellationToken.None);
+        await overflowed.SendAsync(Text('b', 30), CancellationToken.None);
+        await overflowed.SendAsync(Text('c', 20), CancellationToken.None);
+        await WaitUntilAsync(() => Errors(logger).Length == 1, 2000);
+        Errors(logger).Should().Equal("Close callback for session sid-1 failed");
+
+        var broken = NewSession(logger);
+        broken.OnClose = () => throw new InvalidOperationException("close callback failed");
+        var writer = broken.AttachWriter((_, __) => throw new System.Net.WebSockets.WebSocketException("broken"));
+        await broken.SendAsync("42[\"a\"]", CancellationToken.None);
+        await WithTimeoutAsync(writer, 2000, "the writer ends");
+        writer.Status.Should().Be(TaskStatus.RanToCompletion, "the callback's exception does not fault the writer");
+        Errors(logger).Should().Equal("Close callback for session sid-1 failed", "Close callback for session sid-1 failed");
+
+        static string[] Errors(ListLogger<EngineIOSession> logger) =>
+            logger.Entries.Where(e => e.Level == LogLevel.Error).Select(e => e.Message).ToArray();
+    }
+
     /// <summary>A client that never answers the close frame: sends the heartbeat frame and an event every 50 ms.</summary>
     private static async Task PeerAsync(FakeWebSocket socket, string heartbeatFrame, CancellationToken stop)
     {
