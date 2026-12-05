@@ -1,4 +1,6 @@
 using System;
+using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Ave.Extensions.SocketIO;
@@ -113,6 +115,64 @@ public class AcknowledgementTests : IntegrationTestBase
         var ctx = await resultReceived.Task;
         ctx.GetValue<int>(0).Should().Be(1);
         ctx.GetValue<int>(1).Should().Be(2);
+
+        await client.DisconnectAsync();
+    }
+
+    [Fact(DisplayName = "IAK-005: Concurrent emits with ack — every emit gets its own answer")]
+    public async Task IAK005()
+    {
+        if (ShouldSkip) return;
+
+        // Each emit sends a value no other emit sends and the server echoes it in the ack, so an answer
+        // delivered to the wrong callback fails the test as well as an answer that never comes.
+        const int Threads = 16;
+        const int EmitsPerThread = 200;
+
+        using var client = CreateClient();
+        string? disconnectReason = null;
+        client.OnDisconnected += (_, reason) => Volatile.Write(ref disconnectReason, reason);
+        await client.ConnectAsync();
+
+        var answers = new TaskCompletionSource<bool>[Threads * EmitsPerThread];
+        var received = new string?[answers.Length];
+        for (var i = 0; i < answers.Length; i++)
+        {
+            answers[i] = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        // An async start gate: a blocking one would hold thread-pool threads the client needs to answer the
+        // test server's pings (200 ms timeout).
+        var start = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var senders = Enumerable.Range(0, Threads).Select(t => Task.Run(async () =>
+        {
+            await start.Task;
+            for (var i = 0; i < EmitsPerThread; i++)
+            {
+                var n = t * EmitsPerThread + i;
+                await client.EmitAsync("message-with-ack", new object[] { $"{t}-{i}" }, (IDataMessage msg) =>
+                {
+                    Volatile.Write(ref received[n], msg.GetValue<string>(0));
+                    answers[n].TrySetResult(true);
+                    return Task.CompletedTask;
+                });
+            }
+        })).ToArray();
+        start.SetResult(true);
+        var sent = Task.WhenAll(senders);
+        await Task.WhenAny(sent);
+        Volatile.Read(ref disconnectReason).Should().BeNull("the client must stay connected during the burst");
+        await sent;
+
+        var all = Task.WhenAll(answers.Select(a => a.Task));
+        await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(30)));
+
+        var missing = answers.Count(a => !a.Task.IsCompleted);
+        var crossed = Enumerable.Range(0, answers.Length).Count(n =>
+            answers[n].Task.IsCompleted
+            && Volatile.Read(ref received[n]) != $"{n / EmitsPerThread}-{n % EmitsPerThread}");
+        (missing, crossed).Should().Be((0, 0),
+            $"each of the {answers.Length} acked emits must get its own answer (missing {missing}, crossed {crossed})");
 
         await client.DisconnectAsync();
     }

@@ -328,13 +328,17 @@ public class SocketIOClient : ISocketIOClient, IInternalSocketIOClient
         CancellationToken cancellationToken)
     {
         CheckStatusAndData(data);
+
+        // Taken once under the lock: the id the callback is registered under is the id that is sent. Reading
+        // the field again after the lock picks up a concurrent emit's id.
+        int packetId;
         lock (_ackHandlerLock)
         {
-            _packetId++;
-            _ackHandlers.Add(_packetId, ack);
+            packetId = ++_packetId;
+            _ackHandlers.Add(packetId, ack);
         }
         var sessionData = MergeEventData(eventName, data);
-        await _session!.SendAsync(sessionData, _packetId, cancellationToken).ConfigureAwait(false);
+        await _session!.SendAsync(sessionData, packetId, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
