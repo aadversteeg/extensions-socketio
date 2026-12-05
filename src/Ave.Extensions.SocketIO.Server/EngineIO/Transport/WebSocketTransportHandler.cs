@@ -304,7 +304,7 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
                         // A handler closed the session (Engine.IO "1", socket.io disconnect). The pump is
                         // parked in ReceiveAsync and would otherwise sit there until the peer happens to
                         // send another frame, so wake it and let the connection tear down.
-                        loopCts.Cancel();
+                        CancelLoop(loopCts);
                         return;
                     }
                 }
@@ -317,8 +317,24 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
         catch (Exception ex)
         {
             _logger.LogError(ex, "Message dispatch failed for session {Sid}", session.Sid);
-            loopCts.Cancel();
+            CancelLoop(loopCts);
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Wakes the pump. A dispatcher that outlived the bounded drain finds the pump gone and its token source
+    /// disposed; there is nothing left to wake then, and that is not a dispatch failure.
+    /// </summary>
+    private static void CancelLoop(CancellationTokenSource loopCts)
+    {
+        try
+        {
+            loopCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The pump has already ended.
         }
     }
 

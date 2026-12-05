@@ -392,6 +392,44 @@ public class WebSocketTransportHandlerTests
         await WithTimeoutAsync(loop, 5000, "the receive loop must finish after the close frame");
     }
 
+    [Fact(DisplayName = "WST-012: a handler that returns after the bounded drain logs no dispatch failure")]
+    public async Task WST012()
+    {
+        var logger = new ListLogger<WebSocketTransportHandler>();
+        var sut = new WebSocketTransportHandler(
+            logger, new WebSocketFrameCodecV3(), new WebSocketFrameCodecV4());
+
+        var session = NewSession();
+        var handlerEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handled = 0;
+        session.OnMessage = async _ =>
+        {
+            handlerEntered.TrySetResult(true);
+            await release.Task;
+            Interlocked.Increment(ref handled);
+        };
+
+        var socket = new FakeWebSocket();
+        var loop = sut.HandleAsync(socket, session, CancellationToken.None);
+
+        socket.QueueText("42[\"slow\"]");
+        await WithTimeoutAsync(handlerEntered.Task, 2000, "the handler must have started");
+        socket.QueueClose();
+        await WithTimeoutAsync(loop, 8000, "the pump waits for the dispatcher only for a bounded time");
+
+        // The pump is gone; now the handler returns and the dispatcher finds the session closed.
+        release.TrySetResult(true);
+        await WaitUntilAsync(() => Volatile.Read(ref handled) == 1, 2000);
+        await Task.Delay(200);
+
+        Volatile.Read(ref handled).Should().Be(1, "the handler did return");
+        logger.Entries.Where(e => e.Level == LogLevel.Warning).Should().ContainSingle(
+            "the bounded drain is logged once");
+        logger.Entries.Should().NotContain(e => e.Level == LogLevel.Error,
+            "a handler that finishes late on a closed session is not a dispatch failure");
+    }
+
     private static void InterlockedMax(ref int target, int value)
     {
         int current;
