@@ -26,7 +26,7 @@
 
     <!-- All three packages version in lockstep, even when only one of them changed -->
     <VersionPrefix>0.0.3</VersionPrefix>
-    <VersionSuffix>preview.2</VersionSuffix>
+    <VersionSuffix>preview.3</VersionSuffix>
   </PropertyGroup>
 
   <!-- Source Link for improved debugging experience -->
