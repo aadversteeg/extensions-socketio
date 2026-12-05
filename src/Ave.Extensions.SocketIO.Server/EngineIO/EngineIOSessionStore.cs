@@ -41,12 +41,15 @@ public class EngineIOSessionStore : IEngineIOSessionStore
     /// options, which carry the send queue bound.
     /// </summary>
     public EngineIOSessionStore(
-        ISessionIdGenerator idGenerator, SocketIOServerOptions options, ILoggerFactory loggerFactory)
+        ISessionIdGenerator idGenerator,
+        ILogger<EngineIOSessionStore> logger,
+        SocketIOServerOptions options,
+        ILogger<EngineIOSession> sessionLogger)
     {
         _idGenerator = idGenerator;
-        _logger = loggerFactory.CreateLogger<EngineIOSessionStore>();
+        _logger = logger;
         _options = options;
-        _sessionLogger = loggerFactory.CreateLogger<EngineIOSession>();
+        _sessionLogger = sessionLogger;
     }
 
     /// <inheritdoc />
