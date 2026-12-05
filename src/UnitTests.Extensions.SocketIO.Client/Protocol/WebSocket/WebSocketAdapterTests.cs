@@ -171,4 +171,42 @@ public class WebSocketAdapterTests : IDisposable
         await all;
         Volatile.Read(ref writes).Should().Be(1, "nothing is written after dispose");
     }
+
+    [Fact(DisplayName = "WSA-009: a send handed the gate during Dispose writes nothing")]
+    public async Task WSA009()
+    {
+        // The parked write ends inside Dispose (its cancellation callback runs inline) and releases the gate
+        // there. The waiter's own cancellation is still being processed by SemaphoreSlim, so the waiter can
+        // be handed the gate after dispose. Which arm wins is up to the thread pool, so no single round is
+        // deterministic; a round hands the gate over most of the time, and 200 rounds make a miss practically
+        // impossible.
+        const int Rounds = 200;
+        var roundsWithLateWrite = 0;
+
+        for (var round = 0; round < Rounds; round++)
+        {
+            var writes = 0;
+            var clientAdapter = new Mock<IWebSocketClientAdapter>();
+            clientAdapter.Setup(c => c.SendAsync(It.IsAny<byte[]>(), It.IsAny<WebSocketMessageType>(), It.IsAny<CancellationToken>()))
+                .Returns<byte[], WebSocketMessageType, CancellationToken>((_, _, ct) =>
+                {
+                    Interlocked.Increment(ref writes);
+                    var parked = new TaskCompletionSource(); // synchronous continuations, on purpose
+                    ct.Register(() => parked.TrySetCanceled(ct));
+                    return parked.Task;
+                });
+            var sut = new WebSocketAdapter(Mock.Of<ILogger<WebSocketAdapter>>(), clientAdapter.Object);
+
+            var holder = sut.SendAsync(new ProtocolMessage { Type = ProtocolMessageType.Text, Text = "first" }, CancellationToken.None);
+            var waiter = sut.SendAsync(new ProtocolMessage { Type = ProtocolMessageType.Text, Text = "second" }, CancellationToken.None);
+            sut.Dispose();
+
+            var both = Task.WhenAll(holder, waiter);
+            (await Task.WhenAny(both, Task.Delay(1000))).Should().BeSameAs(both, "dispose releases both sends");
+            await both;
+            if (Volatile.Read(ref writes) > 1) roundsWithLateWrite++;
+        }
+
+        roundsWithLateWrite.Should().Be(0, "nothing is written after dispose");
+    }
 }
