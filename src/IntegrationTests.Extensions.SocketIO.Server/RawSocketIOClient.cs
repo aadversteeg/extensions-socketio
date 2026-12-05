@@ -20,7 +20,9 @@ internal sealed class RawSocketIOClient : IAsyncDisposable
     private readonly ClientWebSocket _ws = new();
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentDictionary<string, DateTime> _events = new();
+    private readonly ConcurrentDictionary<string, int> _lengths = new();
     private volatile bool _stopReading;
+    private volatile bool _disconnected;
     private Task? _readLoop;
     private int _unpacedBytes;
 
@@ -70,6 +72,12 @@ internal sealed class RawSocketIOClient : IAsyncDisposable
     /// <summary>Arrival time of the event whose first argument is <paramref name="label"/>, if it arrived.</summary>
     public bool TryGetArrival(string label, out DateTime arrivedAt) => _events.TryGetValue(label, out arrivedAt);
 
+    /// <summary>Length in characters of the frame of the event whose first argument is <paramref name="label"/>.</summary>
+    public bool TryGetLength(string label, out int length) => _lengths.TryGetValue(label, out length);
+
+    /// <summary>True once the server's Socket.IO disconnect packet ("41") has arrived.</summary>
+    public bool Disconnected => _disconnected;
+
     public async Task<bool> WaitForEventAsync(string label, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
@@ -110,7 +118,13 @@ internal sealed class RawSocketIOClient : IAsyncDisposable
                 }
                 else if (text.StartsWith("42", StringComparison.Ordinal))
                 {
-                    _events.TryAdd(LabelOf(text), DateTime.UtcNow);
+                    var label = LabelOf(text);
+                    _lengths.TryAdd(label, text.Length);
+                    _events.TryAdd(label, DateTime.UtcNow);
+                }
+                else if (text == "41")
+                {
+                    _disconnected = true;
                 }
             }
         }
