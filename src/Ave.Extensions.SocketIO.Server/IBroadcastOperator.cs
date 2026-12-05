@@ -29,12 +29,14 @@ public interface IBroadcastOperator
     IBroadcastOperator Except(IEnumerable<string> rooms);
 
     /// <summary>
-    /// Emits an event to all targeted sockets.
+    /// Emits an event to all targeted sockets. Completes when the event is queued for each of them, not when it is
+    /// written or received.
     /// </summary>
     Task EmitAsync(string eventName, IEnumerable<object> data);
 
     /// <summary>
-    /// Emits an event without data to all targeted sockets.
+    /// Emits an event without data to all targeted sockets. Completes when the event is queued for each of them,
+    /// not when it is written or received.
     /// </summary>
     Task EmitAsync(string eventName);
 }

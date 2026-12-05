@@ -39,7 +39,6 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
     private static readonly TimeSpan DispatcherDrainTimeout = TimeSpan.FromSeconds(5);
 
     private readonly ILogger<WebSocketTransportHandler> _logger;
-    private readonly TimeSpan _sendTimeout;
     private readonly WebSocketFrameCodecV3 _frameCodecV3;
     private readonly WebSocketFrameCodecV4 _frameCodecV4;
 
@@ -50,34 +49,18 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
         ILogger<WebSocketTransportHandler> logger,
         WebSocketFrameCodecV3 frameCodecV3,
         WebSocketFrameCodecV4 frameCodecV4)
-        : this(logger, frameCodecV3, frameCodecV4, new SocketIOServerOptions())
-    {
-    }
-
-    /// <summary>
-    /// Initializes a new instance of the <see cref="WebSocketTransportHandler"/> class with the server
-    /// options, which carry the send deadline.
-    /// </summary>
-    public WebSocketTransportHandler(
-        ILogger<WebSocketTransportHandler> logger,
-        WebSocketFrameCodecV3 frameCodecV3,
-        WebSocketFrameCodecV4 frameCodecV4,
-        SocketIOServerOptions options)
     {
         _logger = logger;
         _frameCodecV3 = frameCodecV3;
         _frameCodecV4 = frameCodecV4;
-        _sendTimeout = options.SendTimeout > 0
-            ? TimeSpan.FromMilliseconds(options.SendTimeout)
-            : Timeout.InfiniteTimeSpan;
     }
 
     /// <inheritdoc />
     public async Task HandleAsync(WebSocket webSocket, IEngineIOSession session, CancellationToken cancellationToken)
     {
-        AttachWebSocket(webSocket, session);
+        var writer = AttachWebSocket(webSocket, session);
 
-        await RunReceiveLoopAsync(webSocket, session, cancellationToken).ConfigureAwait(false);
+        await RunReceiveLoopAsync(webSocket, session, writer, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -107,24 +90,27 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
 
         // Step 5: Complete upgrade
         session.UpgradeTransport();
-        AttachWebSocket(webSocket, session);
+        var writer = AttachWebSocket(webSocket, session);
 
         _logger.LogDebug("Transport upgraded to WebSocket for session {Sid}", session.Sid);
 
         // Continue with normal WebSocket message loop
-        await RunReceiveLoopAsync(webSocket, session, cancellationToken).ConfigureAwait(false);
+        await RunReceiveLoopAsync(webSocket, session, writer, cancellationToken).ConfigureAwait(false);
     }
 
-    private void AttachWebSocket(WebSocket webSocket, IEngineIOSession session)
+    /// <summary>
+    /// Hands the socket to the session's writer, the only code that writes to it from now on. Returns the writer.
+    /// </summary>
+    private Task AttachWebSocket(WebSocket webSocket, IEngineIOSession session)
     {
-        ((EngineIOSession)session).AttachWebSocket(
+        return ((EngineIOSession)session).AttachWebSocket(
             (msg, ct) => SendWebSocketMessage(webSocket, session.Version, msg, ct),
-            webSocket.Abort,
-            _sendTimeout,
-            _logger);
+            ct => CloseOutputAsync(webSocket, ct),
+            webSocket.Abort);
     }
 
-    private async Task RunReceiveLoopAsync(WebSocket webSocket, IEngineIOSession session, CancellationToken cancellationToken)
+    private async Task RunReceiveLoopAsync(
+        WebSocket webSocket, IEngineIOSession session, Task writer, CancellationToken cancellationToken)
     {
         var buffer = new byte[64 * 1024];
         var frameCodec = GetFrameCodec(session.Version);
@@ -187,7 +173,7 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
                         Text = text,
                     };
 
-                    if (IsHeartbeatFrame(text))
+                    if (SendQueue.IsHeartbeatFrame(text))
                     {
                         // Handled on the pump: ping/pong must never wait behind application work.
                         await session.ReceiveAsync(message).ConfigureAwait(false);
@@ -266,6 +252,9 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
                 {
                     await session.CloseAsync().ConfigureAwait(false);
                 }
+
+                // The closed session ends its writer; the socket is not given back while the writer still has it.
+                await writer.ConfigureAwait(false);
             }
         }
     }
@@ -278,9 +267,6 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
         delayCts.Cancel();
         return completed == task;
     }
-
-    /// <summary>Engine.IO ping ("2") and pong ("3") packets, which carry no payload.</summary>
-    private static bool IsHeartbeatFrame(string text) => text == "2" || text == "3";
 
     /// <summary>
     /// Drains the application-message queue serially — one message at a time, in arrival order — so the
@@ -362,6 +348,14 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
                 true,
                 cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    private static async Task CloseOutputAsync(WebSocket webSocket, CancellationToken cancellationToken)
+    {
+        // A peer that closed first gets its answer from the receive pump.
+        if (webSocket.State != WebSocketState.Open) return;
+
+        await webSocket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<string> ReceiveTextAsync(WebSocket webSocket, CancellationToken cancellationToken)

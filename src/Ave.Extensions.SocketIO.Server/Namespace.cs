@@ -52,8 +52,8 @@ public class Namespace : INamespace
     /// <inheritdoc />
     public string Name { get; }
 
-    /// <summary>Logger shared by this namespace's sockets and broadcasts.</summary>
-    internal ILogger Logger => _logger;
+    /// <summary>Serializer shared by this namespace's sockets and broadcasts.</summary>
+    internal ISerializer Serializer => _serializer;
 
     /// <inheritdoc />
     public void OnConnection(Func<IServerSocket, Task> handler)
@@ -69,8 +69,7 @@ public class Namespace : INamespace
 
     /// <inheritdoc />
     /// <remarks>
-    /// A broadcast to every socket of the namespace, with the same fan-out as <see cref="To(string)"/>: all
-    /// receivers at once, so one receiver that does not read delays nobody else.
+    /// A broadcast to every socket of the namespace, the same as <see cref="To(string)"/>.
     /// </remarks>
     public async Task EmitAsync(string eventName, IEnumerable<object> data)
     {
@@ -111,7 +110,10 @@ public class Namespace : INamespace
     public IReadOnlyCollection<string> SocketIds => _sockets.Keys.ToList();
 
     /// <inheritdoc />
-    public IServerSocket? GetSocket(string id)
+    public IServerSocket? GetSocket(string id) => FindSocket(id);
+
+    /// <summary>The connected socket with this id, or null.</summary>
+    internal ServerSocket? FindSocket(string id)
     {
         _sockets.TryGetValue(id, out var socket);
         return socket;

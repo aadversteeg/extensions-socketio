@@ -25,12 +25,14 @@ public interface ISocketIOServer
     INamespace Default { get; }
 
     /// <summary>
-    /// Emits an event to all connected sockets in the default namespace.
+    /// Emits an event to all connected sockets in the default namespace. Completes when the
+    /// event is queued for each of them, not when it is written or received.
     /// </summary>
     Task EmitAsync(string eventName, IEnumerable<object> data);
 
     /// <summary>
-    /// Emits an event without data to all connected sockets in the default namespace.
+    /// Emits an event without data to all connected sockets in the default namespace. Completes when the
+    /// event is queued for each of them, not when it is written or received.
     /// </summary>
     Task EmitAsync(string eventName);
 

@@ -117,11 +117,7 @@ public class ServerSocket : IServerSocket
     public async Task EmitAsync(string eventName, IEnumerable<object> data)
     {
         var payload = new[] { eventName }.Concat(data).ToArray();
-        var messages = _serializer.Serialize(payload);
-        foreach (var msg in messages)
-        {
-            await _engineSession.SendAsync(msg, CancellationToken.None).ConfigureAwait(false);
-        }
+        await SendAsync(_serializer.Serialize(payload)).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -142,11 +138,7 @@ public class ServerSocket : IServerSocket
         }
 
         var payload = new[] { eventName }.Concat(data).ToArray();
-        var messages = _serializer.Serialize(payload, packetId);
-        foreach (var msg in messages)
-        {
-            await _engineSession.SendAsync(msg, CancellationToken.None).ConfigureAwait(false);
-        }
+        await SendAsync(_serializer.Serialize(payload, packetId)).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -199,6 +191,10 @@ public class ServerSocket : IServerSocket
         new BroadcastOperator(_namespace, _roomManager).WithExclude(Id);
 
     /// <inheritdoc />
+    /// <remarks>
+    /// With <paramref name="close"/> the connection closes once what was sent before, and the disconnect packet,
+    /// have been written; it does not drop them.
+    /// </remarks>
     public async Task DisconnectAsync(bool close)
     {
         if (!Connected) return;
@@ -213,8 +209,17 @@ public class ServerSocket : IServerSocket
 
         if (close)
         {
-            await _engineSession.CloseAsync().ConfigureAwait(false);
+            await _engineSession.CloseWhenSentAsync().ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Queues one packet for this socket: its messages as one unit, so attachments of two emitters never mix.
+    /// Broadcasts queue the same serialized unit for every receiver.
+    /// </summary>
+    internal Task SendAsync(IReadOnlyList<ProtocolMessage> messages)
+    {
+        return _engineSession.SendAsync(messages, CancellationToken.None);
     }
 
     /// <summary>
@@ -310,9 +315,6 @@ public class ServerSocket : IServerSocket
     private async Task SendAckDataAsync(int packetId, object[] data, CancellationToken cancellationToken)
     {
         var messages = _serializer.SerializeAckData(data, packetId);
-        foreach (var msg in messages)
-        {
-            await _engineSession.SendAsync(msg, cancellationToken).ConfigureAwait(false);
-        }
+        await _engineSession.SendAsync(messages, cancellationToken).ConfigureAwait(false);
     }
 }

@@ -25,12 +25,14 @@ public interface INamespace
     void Use(Func<IServerSocket, Func<Task>, Task> middleware);
 
     /// <summary>
-    /// Emits an event to all connected sockets in this namespace.
+    /// Emits an event to all connected sockets in this namespace. Completes when the
+    /// event is queued for each of them, not when it is written or received.
     /// </summary>
     Task EmitAsync(string eventName, IEnumerable<object> data);
 
     /// <summary>
-    /// Emits an event without data to all connected sockets in this namespace.
+    /// Emits an event without data to all connected sockets in this namespace. Completes when the
+    /// event is queued for each of them, not when it is written or received.
     /// </summary>
     Task EmitAsync(string eventName);
 

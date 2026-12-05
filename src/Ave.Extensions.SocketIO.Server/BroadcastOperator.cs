@@ -1,10 +1,7 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
-using System.Net.WebSockets;
 using System.Threading.Tasks;
-using Microsoft.Extensions.Logging;
 using Ave.Extensions.SocketIO.Server.Rooms;
 
 namespace Ave.Extensions.SocketIO.Server;
@@ -74,26 +71,22 @@ public class BroadcastOperator : IBroadcastOperator
 
     /// <inheritdoc />
     /// <remarks>
-    /// All receivers are sent to at once and awaited together, so one slow or dead receiver delays nobody
-    /// else. A receiver lost to its transport (timed out, closed, aborted) is skipped: its own session closes
-    /// it, and the broadcast still completes normally for the others. Any other failure, such as a payload
-    /// that cannot be serialized, reaches the caller once every send has completed. The order of events per
-    /// receiver is unchanged: the caller awaits the broadcast, and each receiver serializes its own sends.
+    /// The event is serialized once and the same packet is queued for every receiver, so a payload that cannot be
+    /// serialized fails before anybody gets anything. Queuing never waits for a receiver: a slow or dead one delays
+    /// nobody, and its own session ends it.
     /// </remarks>
     public async Task EmitAsync(string eventName, IEnumerable<object> data)
     {
-        var args = data as object[] ?? data.ToArray();
-        var sends = new List<Task>();
+        var payload = new[] { eventName }.Concat(data).ToArray();
+        var messages = _namespace.Serializer.Serialize(payload);
         foreach (var socketId in ResolveTargetSocketIds())
         {
-            var socket = _namespace.GetSocket(socketId);
+            var socket = _namespace.FindSocket(socketId);
             if (socket != null)
             {
-                sends.Add(EmitToAsync(socket, eventName, args));
+                await socket.SendAsync(messages).ConfigureAwait(false);
             }
         }
-
-        await Task.WhenAll(sends).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -101,26 +94,6 @@ public class BroadcastOperator : IBroadcastOperator
     {
         await EmitAsync(eventName, Enumerable.Empty<object>()).ConfigureAwait(false);
     }
-
-    private async Task EmitToAsync(IServerSocket socket, string eventName, object[] args)
-    {
-        try
-        {
-            await socket.EmitAsync(eventName, args).ConfigureAwait(false);
-        }
-        catch (Exception e) when (IsTransportFailure(e))
-        {
-            _namespace.Logger.LogDebug(e, "Broadcast of '{Event}' to socket {SocketId} failed; skipped", eventName, socket.Id);
-        }
-    }
-
-    /// <summary>What a dead, slow or closed receiver produces; nothing the caller could act on.</summary>
-    private static bool IsTransportFailure(Exception e) =>
-        e is TimeoutException
-        || e is OperationCanceledException
-        || e is WebSocketException
-        || e is IOException
-        || e is ObjectDisposedException;
 
     private HashSet<string> ResolveTargetSocketIds()
     {

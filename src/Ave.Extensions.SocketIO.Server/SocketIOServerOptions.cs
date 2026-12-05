@@ -19,21 +19,21 @@ public class SocketIOServerOptions
 
     /// <summary>
     /// Gets or sets the ping timeout in milliseconds. Defaults to 20000.
-    /// On Engine.IO v4 the timeout runs from the moment the server queues its ping, and the ping waits behind
-    /// the writes already queued for that client, so a client with more than one ping timeout of writes queued
-    /// is closed, even when it reads steadily.
+    /// Pings and pongs are written ahead of the messages queued for a client, so only the one message being written
+    /// can delay them. A client must take any single message within one ping timeout; a client that takes nothing is
+    /// closed by the ping timeout at the latest.
     /// </summary>
     public int PingTimeout { get; set; } = 20000;
 
     /// <summary>
-    /// Gets or sets the send deadline in milliseconds: how long one write to a WebSocket client may take.
-    /// The time a send waits for its turn behind earlier writes does not count, so the deadline does not cut a
-    /// client that is slow but keeps reading, however much is queued for it; on Engine.IO v4 the heartbeat
-    /// still does (see <see cref="PingTimeout"/>). A write that misses the deadline closes that
-    /// client's session, which releases every send queued behind it, so a client that stops reading holds
-    /// up its senders for one deadline at most. Zero or less disables the deadline. Defaults to 5000.
+    /// Gets or sets the bound on the data waiting for one client, counted as text characters plus binary bytes; text
+    /// costs about twice that in memory. A packet (an event or acknowledgement with its binary attachments) that finds
+    /// packets already waiting and would take the waiting size past the bound closes that client's session, and what
+    /// waited is dropped. A packet that finds nothing waiting is always accepted, whatever its size, and the packet
+    /// being written does not count. Senders never wait for a client; this bound and the heartbeat are what end a
+    /// client that does not take its data. Zero or less disables the bound. Defaults to 16 MiB.
     /// </summary>
-    public int SendTimeout { get; set; } = 5000;
+    public int MaxSendQueueBytes { get; set; } = 16 * 1024 * 1024;
 
     /// <summary>
     /// Gets or sets the maximum payload size in bytes. Defaults to 1MB.

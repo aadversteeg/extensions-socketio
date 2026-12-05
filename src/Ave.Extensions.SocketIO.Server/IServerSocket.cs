@@ -66,17 +66,21 @@ public interface IServerSocket
     void OnDisconnect(Func<string, Task> handler);
 
     /// <summary>
-    /// Emits an event with data to this socket.
+    /// Emits an event with data to this socket. Completes when the event is queued for the client, not when it is
+    /// written or received.
     /// </summary>
     Task EmitAsync(string eventName, IEnumerable<object> data);
 
     /// <summary>
-    /// Emits an event without data to this socket.
+    /// Emits an event without data to this socket. Completes when the event is queued for the client, not when it
+    /// is written or received.
     /// </summary>
     Task EmitAsync(string eventName);
 
     /// <summary>
-    /// Emits an event with data and waits for an acknowledgement from the client.
+    /// Emits an event with data and asks the client for an acknowledgement, which is passed to
+    /// <paramref name="ack"/> when it arrives. Completes when the event is queued for the client, not when it is
+    /// written or acknowledged.
     /// </summary>
     Task EmitAsync(string eventName, IEnumerable<object> data, Func<IDataMessage, Task> ack);
 
@@ -116,7 +120,8 @@ public interface IServerSocket
     IBroadcastOperator Broadcast { get; }
 
     /// <summary>
-    /// Disconnects this socket.
+    /// Disconnects this socket: sends the client the disconnect packet. With <paramref name="close"/> the whole
+    /// connection closes too, after what was sent before and the disconnect packet have been written.
     /// </summary>
     Task DisconnectAsync(bool close = false);
 }
