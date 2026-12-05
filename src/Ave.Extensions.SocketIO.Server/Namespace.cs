@@ -68,12 +68,13 @@ public class Namespace : INamespace
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// A broadcast to every socket of the namespace, with the same fan-out as <see cref="To(string)"/>: all
+    /// receivers at once, so one receiver that does not read delays nobody else.
+    /// </remarks>
     public async Task EmitAsync(string eventName, IEnumerable<object> data)
     {
-        foreach (var socket in _sockets.Values)
-        {
-            await socket.EmitAsync(eventName, data).ConfigureAwait(false);
-        }
+        await new BroadcastOperator(this, _roomManager).EmitAsync(eventName, data).ConfigureAwait(false);
     }
 
     /// <inheritdoc />

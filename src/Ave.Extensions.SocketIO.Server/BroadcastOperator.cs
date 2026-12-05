@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Net.WebSockets;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Ave.Extensions.SocketIO.Server.Rooms;
@@ -73,9 +75,10 @@ public class BroadcastOperator : IBroadcastOperator
     /// <inheritdoc />
     /// <remarks>
     /// All receivers are sent to at once and awaited together, so one slow or dead receiver delays nobody
-    /// else. A receiver whose send fails or times out is skipped (it is closed by its own session); the
-    /// broadcast still completes normally for the others. The order of events per receiver is unchanged:
-    /// the caller awaits the broadcast, and each receiver serializes its own sends.
+    /// else. A receiver lost to its transport (timed out, closed, aborted) is skipped: its own session closes
+    /// it, and the broadcast still completes normally for the others. Any other failure, such as a payload
+    /// that cannot be serialized, reaches the caller once every send has completed. The order of events per
+    /// receiver is unchanged: the caller awaits the broadcast, and each receiver serializes its own sends.
     /// </remarks>
     public async Task EmitAsync(string eventName, IEnumerable<object> data)
     {
@@ -105,11 +108,19 @@ public class BroadcastOperator : IBroadcastOperator
         {
             await socket.EmitAsync(eventName, args).ConfigureAwait(false);
         }
-        catch (Exception e)
+        catch (Exception e) when (IsTransportFailure(e))
         {
             _namespace.Logger.LogDebug(e, "Broadcast of '{Event}' to socket {SocketId} failed; skipped", eventName, socket.Id);
         }
     }
+
+    /// <summary>What a dead, slow or closed receiver produces; nothing the caller could act on.</summary>
+    private static bool IsTransportFailure(Exception e) =>
+        e is TimeoutException
+        || e is OperationCanceledException
+        || e is WebSocketException
+        || e is IOException
+        || e is ObjectDisposedException;
 
     private HashSet<string> ResolveTargetSocketIds()
     {
