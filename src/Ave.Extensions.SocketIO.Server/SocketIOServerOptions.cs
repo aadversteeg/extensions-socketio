@@ -19,9 +19,10 @@ public class SocketIOServerOptions
 
     /// <summary>
     /// Gets or sets the ping timeout in milliseconds. Defaults to 20000.
-    /// Pings and pongs are written ahead of the messages queued for a client, so only the one message being written
-    /// can delay them. A client must take any single message within one ping timeout; a client that takes nothing is
-    /// closed by the ping timeout at the latest.
+    /// Pings and pongs go ahead of the messages still queued for a client; the message being written and what the
+    /// transport has already buffered go first. A client that does not take those within one ping timeout is closed.
+    /// A client that takes nothing at all is closed by the ping timeout on Engine.IO v4; an Engine.IO v3 client that
+    /// keeps pinging without reading is ended only when its queue passes <see cref="MaxSendQueueBytes"/>.
     /// </summary>
     public int PingTimeout { get; set; } = 20000;
 
@@ -31,7 +32,9 @@ public class SocketIOServerOptions
     /// packets already waiting and would take the waiting size past the bound closes that client's session, and what
     /// waited is dropped. A packet that finds nothing waiting is always accepted, whatever its size, and the packet
     /// being written does not count. Senders never wait for a client; this bound and the heartbeat are what end a
-    /// client that does not take its data. Zero or less disables the bound. Defaults to 16 MiB.
+    /// client that does not take its data. Set it well above the largest packets sent in a row: with packets larger
+    /// than the bound, whether a healthy client is cut depends on how far its writer has got. Zero or less disables
+    /// the bound. Defaults to 16 MiB.
     /// </summary>
     public int MaxSendQueueBytes { get; set; } = 16 * 1024 * 1024;
 

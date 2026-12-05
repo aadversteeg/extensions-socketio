@@ -52,12 +52,19 @@ public class EngineIOSessionTests
             .Select(i => Task.Run(() => session.SendAsync(i % 5 == 0 ? "2" : $"4{i}", CancellationToken.None)))
             .ToArray();
 
+        // Ten of the sends are pings; a ping that finds another one waiting is dropped, the data sends never are.
+        const int DataSends = Senders - Senders / 5;
         await Task.WhenAll(sends);
         var deadline = DateTime.UtcNow.AddSeconds(5);
-        while (DateTime.UtcNow < deadline) { lock (sent) { if (sent.Count == Senders) break; } await Task.Delay(10); }
+        while (DateTime.UtcNow < deadline) { lock (sent) { if (sent.Count(t => t != "2") == DataSends) break; } await Task.Delay(10); }
+        await Task.Delay(50);
 
         Volatile.Read(ref overlaps).Should().Be(0, "concurrent SendAsync on one WebSocket is illegal");
-        lock (sent) { sent.Should().HaveCount(Senders, "serializing must not drop or duplicate a send"); }
+        lock (sent)
+        {
+            sent.Where(t => t != "2").Should().OnlyHaveUniqueItems().And.HaveCount(DataSends, "serializing must not drop or duplicate a send");
+            sent.Should().Contain("2", "the pings were written too");
+        }
     }
 
     [Fact(DisplayName = "EIS-002: a send that is still in flight does not block an unrelated receive")]

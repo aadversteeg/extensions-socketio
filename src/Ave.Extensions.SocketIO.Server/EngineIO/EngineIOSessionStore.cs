@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Ave.Extensions.SocketIO.Server.EngineIO;
 
@@ -16,25 +15,6 @@ public class EngineIOSessionStore : IEngineIOSessionStore
     private readonly ILogger<EngineIOSessionStore> _logger;
     private readonly SocketIOServerOptions _options;
     private readonly ILogger<EngineIOSession> _sessionLogger;
-
-    /// <summary>
-    /// Initializes a new instance of the <see cref="EngineIOSessionStore"/> class.
-    /// </summary>
-    public EngineIOSessionStore(ISessionIdGenerator idGenerator)
-        : this(idGenerator, NullLogger<EngineIOSessionStore>.Instance)
-    {
-    }
-
-    /// <summary>
-    /// Initializes a new instance of the <see cref="EngineIOSessionStore"/> class.
-    /// </summary>
-    public EngineIOSessionStore(ISessionIdGenerator idGenerator, ILogger<EngineIOSessionStore> logger)
-    {
-        _idGenerator = idGenerator;
-        _logger = logger;
-        _options = new SocketIOServerOptions();
-        _sessionLogger = NullLogger<EngineIOSession>.Instance;
-    }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="EngineIOSessionStore"/> class whose sessions take the server

@@ -33,6 +33,7 @@ public class EngineIOSession : IEngineIOSession
     private readonly CancellationTokenSource _lifetime = new CancellationTokenSource();
 
     private int _shutDown;
+    private int _closing;
     private Action? _abortTransport;
 
     /// <summary>
@@ -101,6 +102,9 @@ public class EngineIOSession : IEngineIOSession
         return Task.Run(() => RunWriterAsync(write, closeOutput));
     }
 
+    /// <summary>Heartbeat frames and units waiting in this session's queue, and the waiting size. For tests.</summary>
+    internal (int Heartbeats, int Units, long WaitingBytes) SendQueueSnapshot() => _queue.Snapshot();
+
     /// <inheritdoc />
     public Task SendAsync(ProtocolMessage message, CancellationToken cancellationToken)
     {
@@ -133,9 +137,13 @@ public class EngineIOSession : IEngineIOSession
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// Nothing is taken from the client once the session is closed or an orderly close has begun: the message is
+    /// dropped, heartbeat frames included, so a client cannot keep a closing session alive.
+    /// </remarks>
     public async Task ReceiveAsync(ProtocolMessage message)
     {
-        if (!IsOpen) return;
+        if (!IsOpen || Volatile.Read(ref _closing) == 1) return;
 
         var handler = OnMessage;
         if (handler != null)
@@ -175,6 +183,7 @@ public class EngineIOSession : IEngineIOSession
     /// <inheritdoc />
     public Task CloseWhenSentAsync()
     {
+        Volatile.Write(ref _closing, 1);
         if (_queue.BeginClose() && ShutDown())
         {
             OnClose?.Invoke();
@@ -226,7 +235,7 @@ public class EngineIOSession : IEngineIOSession
         }
 
         // Every other end of the writer closes the session: an open session always has its writer.
-        if (ShutDown()) OnClose?.Invoke();
+        if (ShutDown()) InvokeOnCloseLogged();
     }
 
     /// <summary>
@@ -247,9 +256,25 @@ public class EngineIOSession : IEngineIOSession
             }
             finally
             {
-                OnClose?.Invoke();
+                InvokeOnCloseLogged();
             }
         });
+    }
+
+    /// <summary>
+    /// Runs the close callback where no caller can take its exception (the writer, the overflow task): a failure is
+    /// logged instead of left unobserved.
+    /// </summary>
+    private void InvokeOnCloseLogged()
+    {
+        try
+        {
+            OnClose?.Invoke();
+        }
+        catch (Exception e)
+        {
+            _logger.LogError(e, "Close callback for session {Sid} failed", Sid);
+        }
     }
 
     /// <summary>

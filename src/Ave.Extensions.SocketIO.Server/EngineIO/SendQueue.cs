@@ -12,7 +12,9 @@ namespace Ave.Extensions.SocketIO.Server.EngineIO;
 /// </summary>
 /// <remarks>
 /// Two lanes. Engine.IO ping and pong frames go ahead of waiting data, so a long queue does not delay the
-/// heartbeat; only the unit being written can. A data unit is one Socket.IO packet: its text message and its
+/// heartbeat; only the unit being written can. At most one ping and one pong wait: a frame that finds the same frame
+/// already waiting is dropped, so a client that pings in a loop and never reads holds nothing. A data unit is one
+/// Socket.IO packet: its text message and its
 /// binary attachments, taken and written together. The bound applies to data units only: a unit is refused when
 /// units are already waiting and the waiting size with this unit would pass the limit. A unit that finds nothing
 /// waiting is always accepted, and a unit the consumer has taken no longer counts. Sizes are text characters plus
@@ -20,11 +22,15 @@ namespace Ave.Extensions.SocketIO.Server.EngineIO;
 /// </remarks>
 internal sealed class SendQueue
 {
+    private static readonly IReadOnlyList<ProtocolMessage> Ping = Frame("2");
+    private static readonly IReadOnlyList<ProtocolMessage> Pong = Frame("3");
+
     private readonly object _lock = new object();
-    private readonly Queue<IReadOnlyList<ProtocolMessage>> _heartbeats = new Queue<IReadOnlyList<ProtocolMessage>>();
     private readonly Queue<Unit> _units = new Queue<Unit>();
     private readonly long _limit;
     private long _waitingBytes;
+    private bool _pingWaiting;
+    private bool _pongWaiting;
     private State _state;
     private bool _hasWriter;
     private TaskCompletionSource<bool>? _writerWake;
@@ -66,7 +72,10 @@ internal sealed class SendQueue
 
             if (heartbeat)
             {
-                _heartbeats.Enqueue(messages);
+                var ping = messages[0].Text == "2";
+                if (ping ? _pingWaiting : _pongWaiting) return AddResult.Dropped;
+                if (ping) _pingWaiting = true;
+                else _pongWaiting = true;
             }
             else
             {
@@ -156,7 +165,17 @@ internal sealed class SendQueue
             TaskCompletionSource<bool> wake;
             lock (_lock)
             {
-                if (_heartbeats.Count > 0) return _heartbeats.Dequeue();
+                if (_pingWaiting)
+                {
+                    _pingWaiting = false;
+                    return Ping;
+                }
+
+                if (_pongWaiting)
+                {
+                    _pongWaiting = false;
+                    return Pong;
+                }
 
                 if (_units.Count > 0)
                 {
@@ -191,7 +210,7 @@ internal sealed class SendQueue
         TaskCompletionSource<ProtocolMessage[]> poll;
         lock (_lock)
         {
-            if (!_hasWriter && (_heartbeats.Count > 0 || _units.Count > 0))
+            if (!_hasWriter && (_pingWaiting || _pongWaiting || _units.Count > 0))
             {
                 var messages = TakeAllLocked();
                 if (_state == State.Closing)
@@ -220,6 +239,18 @@ internal sealed class SendQueue
         return poll.Task;
     }
 
+    /// <summary>Heartbeat frames and units waiting, and the waiting size. For tests.</summary>
+    public (int Heartbeats, int Units, long WaitingBytes) Snapshot()
+    {
+        lock (_lock)
+        {
+            return ((_pingWaiting ? 1 : 0) + (_pongWaiting ? 1 : 0), _units.Count, _waitingBytes);
+        }
+    }
+
+    private static IReadOnlyList<ProtocolMessage> Frame(string text) =>
+        new[] { new ProtocolMessage { Type = ProtocolMessageType.Text, Text = text } };
+
     private static long SizeOf(IReadOnlyList<ProtocolMessage> messages)
     {
         long bytes = 0;
@@ -236,7 +267,9 @@ internal sealed class SendQueue
     private ProtocolMessage[] TakeAllLocked()
     {
         var messages = new List<ProtocolMessage>();
-        while (_heartbeats.Count > 0) messages.AddRange(_heartbeats.Dequeue());
+        if (_pingWaiting) messages.AddRange(Ping);
+        if (_pongWaiting) messages.AddRange(Pong);
+        _pingWaiting = _pongWaiting = false;
         while (_units.Count > 0) messages.AddRange(_units.Dequeue().Messages);
         _waitingBytes = 0;
         return messages.ToArray();
@@ -245,7 +278,7 @@ internal sealed class SendQueue
     private void EndLocked()
     {
         _state = State.Ended;
-        _heartbeats.Clear();
+        _pingWaiting = _pongWaiting = false;
         _units.Clear();
         _waitingBytes = 0;
         _writerWake?.TrySetResult(true);

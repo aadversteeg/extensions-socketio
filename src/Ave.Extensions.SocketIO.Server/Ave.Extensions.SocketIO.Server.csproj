@@ -15,6 +15,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="UnitTests.Extensions.SocketIO.Server" />
+    <InternalsVisibleTo Include="IntegrationTests.Extensions.SocketIO.Server" />
   </ItemGroup>
 
   <ItemGroup>
