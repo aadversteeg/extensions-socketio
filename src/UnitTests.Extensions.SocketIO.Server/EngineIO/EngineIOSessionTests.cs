@@ -21,7 +21,7 @@ public class EngineIOSessionTests
     private static EngineIOSession NewWebSocketSession() =>
         new("sid-1", EngineIOVersion.V4, TransportProtocol.WebSocket);
 
-    [Fact(DisplayName = "EIS-001: concurrent sends never overlap inside the transport send callback")]
+    [Fact(DisplayName = "EIS-001: concurrent sends, heartbeat frames among them, never overlap inside the transport write")]
     public async Task EIS001()
     {
         const int Senders = 50;
@@ -49,7 +49,7 @@ public class EngineIOSessionTests
 
         var sends = Enumerable
             .Range(0, Senders)
-            .Select(i => Task.Run(() => session.SendAsync($"4{i}", CancellationToken.None)))
+            .Select(i => Task.Run(() => session.SendAsync(i % 5 == 0 ? "2" : $"4{i}", CancellationToken.None)))
             .ToArray();
 
         await Task.WhenAll(sends);

@@ -232,7 +232,7 @@ public class WebSocketTransportHandler : IWebSocketTransportHandler
                 // The dispatcher owns the tail of the queue, so it gets the chance to deliver it before the
                 // session closes; a handler failure surfaces here, the same way it used to surface out of
                 // the pump. The wait is bounded: a handler that never returns must not keep the
-                // connection, and every sender queued on it, alive.
+                // connection alive.
                 if (await WaitBoundedAsync(dispatcher, DispatcherDrainTimeout).ConfigureAwait(false))
                 {
                     await dispatcher.ConfigureAwait(false);
