@@ -178,9 +178,9 @@ public class WebSocketAdapterTests : IDisposable
         // The parked write ends inside Dispose (its cancellation callback runs inline) and releases the gate
         // there. The waiter's own cancellation is still being processed by SemaphoreSlim, so the waiter can
         // be handed the gate after dispose. Which arm wins is up to the thread pool, so no single round is
-        // deterministic; a round hands the gate over most of the time, and 200 rounds make a miss practically
-        // impossible.
-        const int Rounds = 200;
+        // deterministic: a round hands the gate over about once in a thousand. With the re-check removed,
+        // 10 000 rounds caught it in 20 of 20 runs, at least twice per run.
+        const int Rounds = 10_000;
         var roundsWithLateWrite = 0;
 
         for (var round = 0; round < Rounds; round++)

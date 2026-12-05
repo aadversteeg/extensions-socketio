@@ -430,6 +430,22 @@ public class WebSocketTransportHandlerTests
             "a handler that finishes late on a closed session is not a dispatch failure");
     }
 
+    [Fact(DisplayName = "WST-013: closing an idle session from outside ends the pump; the socket is aborted")]
+    public async Task WST013()
+    {
+        // No write in flight, a peer that sends nothing: what a pong timeout closes. Only aborting the
+        // socket ends the pump's pending read.
+        var session = NewSession();
+        var socket = new FakeWebSocket();
+        var loop = _sut.HandleAsync(socket, session, CancellationToken.None);
+        await Task.Delay(100);
+
+        await session.CloseAsync();
+
+        await WithTimeoutAsync(loop, 1000, "the receive pump must end once its session is closed");
+        socket.State.Should().Be(System.Net.WebSockets.WebSocketState.Aborted, "the close aborts the socket");
+    }
+
     private static void InterlockedMax(ref int target, int value)
     {
         int current;
