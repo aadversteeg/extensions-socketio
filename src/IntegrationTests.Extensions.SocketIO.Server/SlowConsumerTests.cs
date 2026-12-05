@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Linq;
 using System.Threading.Tasks;
 using FluentAssertions;
+using Microsoft.Extensions.Logging;
 using Ave.Extensions.SocketIO.Server;
 
 namespace IntegrationTests.Extensions.SocketIO.Server;
@@ -101,6 +102,8 @@ public class SlowConsumerTests
         (_disconnectedAt["a"] - slowestStarted).Should().BeLessThan(TimeSpan.FromMilliseconds(DefaultSendTimeoutMs + 1000),
             "the stalled client is cut within the deadline plus a margin");
         _disconnectedAt.Should().NotContainKey("b", "the healthy client stays connected");
+        SendTimeoutWarnings(helper).Should().ContainSingle("the missed deadline is logged once for the cut session")
+            .Which.Should().EndWith("after 5s; closing");
     }
 
     [Fact(DisplayName = "SSC-002: a pong timeout during a stalled broadcast completes every waiting sender; the room still works")]
@@ -147,4 +150,88 @@ public class SlowConsumerTests
             "the healthy client must receive a broadcast sent after the stalled one was closed");
         _disconnectedAt.Should().NotContainKey("b", "the healthy client stays connected");
     }
+
+    [Fact(DisplayName = "SSC-003: a client that reads steadily but slowly receives a whole burst; nothing is dropped")]
+    public async Task SSC003()
+    {
+        // 40 events of 512 KB queued at once for a client that reads about 2.5 MB/s: after the socket buffers
+        // fill, the burst takes seconds to deliver, several times the 1 s send deadline, while every single
+        // write takes about 0.2 s.
+        const int Burst = 40;
+        await using var helper = await StartServerAsync(o =>
+        {
+            o.PingInterval = 120_000;
+            o.SendTimeout = 1000;
+        });
+        var payload = new string('x', 512 * 1024);
+
+        await using var b = await RawSocketIOClient.ConnectAsync(helper.Port, "b");
+        b.ReadDelay = TimeSpan.FromMilliseconds(25);
+        b.StartReading();
+        await WaitUntilAsync(() => _sockets.Count == 1, 5000);
+        _sockets.Should().HaveCount(1, "the client must have joined the room");
+
+        var started = DateTime.UtcNow;
+        var broadcasts = Enumerable
+            .Range(0, Burst)
+            .Select(i => Task.Run(() => helper.Server.To(Room).EmitAsync("big", new object[] { $"m{i}", payload })))
+            .ToArray();
+        var all = Task.WhenAll(broadcasts);
+        (await Task.WhenAny(all, Task.Delay(30_000)) == all).Should().BeTrue("the burst must be delivered");
+        await all;
+        await WaitUntilAsync(() => b.EventCount == Burst, 5000);
+        (DateTime.UtcNow - started).Should().BeGreaterThan(TimeSpan.FromMilliseconds(2000),
+            "the burst must take well over the send deadline, or the test proved nothing");
+        b.EventCount.Should().Be(Burst, "a client that keeps reading receives every event of the burst");
+        _disconnectedAt.Should().NotContainKey("b", "a slow client that keeps making progress is not cut");
+        SendTimeoutWarnings(helper).Should().BeEmpty("no single write missed the deadline");
+    }
+
+    [Fact(DisplayName = "SSC-004: the emit whose write misses the deadline throws TimeoutException; the warning is logged once")]
+    public async Task SSC004()
+    {
+        // On a real socket the cancelled write aborts the socket, and the receive pump closes the session
+        // at the same moment. The sender must report the missed deadline whoever closes the session.
+        const int Clients = 5;
+        await using var helper = await StartServerAsync(o =>
+        {
+            o.PingInterval = 120_000;
+            o.SendTimeout = 500;
+        });
+        var payload = new string('x', 512 * 1024);
+
+        for (var c = 0; c < Clients; c++)
+        {
+            var name = $"a{c}";
+            await using var a = await RawSocketIOClient.ConnectAsync(helper.Port, name); // never reads
+            await WaitUntilAsync(() => _sockets.ContainsKey(name), 5000);
+            _sockets.Should().ContainKey(name, "the client must have connected");
+
+            Exception? failure = null;
+            for (var i = 0; i < 100 && failure == null && !_disconnectedAt.ContainsKey(name); i++)
+            {
+                try
+                {
+                    await _sockets[name].EmitAsync("big", new object[] { $"m{i}", payload });
+                }
+                catch (Exception e)
+                {
+                    failure = e;
+                }
+            }
+
+            failure.Should().BeOfType<TimeoutException>(
+                $"the emit to {name} that parked until the deadline must report it");
+            await WaitUntilAsync(() => _disconnectedAt.ContainsKey(name), 2000);
+            _disconnectedAt.Should().ContainKey(name, "the missed deadline closes the session");
+            SendTimeoutWarnings(helper).Should().HaveCount(c + 1, "one warning per cut session");
+        }
+
+        SendTimeoutWarnings(helper).Should().OnlyContain(m => m.EndsWith("after 0.5s; closing"));
+    }
+
+    private static string[] SendTimeoutWarnings(ServerTestHelper helper) => helper.Logs
+        .Where(e => e.Level == LogLevel.Warning && e.Message.StartsWith("Send timeout for session", StringComparison.Ordinal))
+        .Select(e => e.Message)
+        .ToArray();
 }

@@ -36,10 +36,21 @@ internal sealed class FakeWebSocket : WebSocket
     }
 
     /// <summary>
-    /// When set, every write parks until the socket is aborted or the write's token is cancelled — a peer
-    /// that has stopped reading, with the TCP window full.
+    /// When set, every write parks until the socket is aborted or the write's token is cancelled (which aborts
+    /// the socket) — a peer that has stopped reading, with the TCP window full.
     /// </summary>
     public bool BlockSends { get; set; }
+
+    /// <summary>
+    /// When set, every write takes this long before it completes: a peer that keeps reading, slowly.
+    /// </summary>
+    public TimeSpan SendDelay { get; set; }
+
+    /// <summary>
+    /// Runs after a cancelled write has aborted the socket and before that write throws. Lets a test fix the
+    /// order a real socket leaves to chance: the receive pump sees the abort and closes the session first.
+    /// </summary>
+    public Func<Task>? OnSendCancelled { get; set; }
 
     /// <summary>Number of writes that have started (blocked ones included).</summary>
     public int SendsEntered => Volatile.Read(ref _sendsEntered);
@@ -110,14 +121,33 @@ internal sealed class FakeWebSocket : WebSocket
 
         if (BlockSends)
         {
-            var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            using (cancellationToken.Register(() => cancelled.TrySetResult(true)))
+            // Like a real socket: cancelling a write aborts the whole socket, which also fails the pending read.
+            using (cancellationToken.Register(Abort))
             {
-                await Task.WhenAny(_aborted.Task, cancelled.Task).ConfigureAwait(false);
+                await _aborted.Task.ConfigureAwait(false);
             }
 
-            cancellationToken.ThrowIfCancellationRequested();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                if (OnSendCancelled != null) await OnSendCancelled().ConfigureAwait(false);
+                throw new OperationCanceledException(cancellationToken);
+            }
+
             throw new WebSocketException(WebSocketError.InvalidState, "aborted");
+        }
+
+        if (SendDelay > TimeSpan.Zero)
+        {
+            using (cancellationToken.Register(Abort))
+            {
+                await Task.WhenAny(Task.Delay(SendDelay), _aborted.Task).ConfigureAwait(false);
+            }
+
+            if (_aborted.Task.IsCompleted)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new WebSocketException(WebSocketError.InvalidState, "aborted");
+            }
         }
 
         if (messageType == WebSocketMessageType.Text)

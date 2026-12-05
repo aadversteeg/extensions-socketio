@@ -23,10 +23,11 @@ public class SocketIOServerOptions
     public int PingTimeout { get; set; } = 20000;
 
     /// <summary>
-    /// Gets or sets the send deadline in milliseconds: how long one send to a WebSocket client may take,
-    /// waiting for its turn plus writing. A send that misses it closes that client's session, so a client
-    /// that stops reading cannot hold up the senders behind it. Zero or less disables the deadline.
-    /// Defaults to 5000.
+    /// Gets or sets the send deadline in milliseconds: how long one write to a WebSocket client may take.
+    /// The time a send waits for its turn behind earlier writes does not count, so a client that is slow but
+    /// keeps reading is not cut, however much is queued for it. A write that misses the deadline closes that
+    /// client's session, which releases every send queued behind it, so a client that stops reading holds
+    /// up its senders for one deadline at most. Zero or less disables the deadline. Defaults to 5000.
     /// </summary>
     public int SendTimeout { get; set; } = 5000;
 

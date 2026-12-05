@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -38,6 +39,12 @@ public class EngineIOSession : IEngineIOSession
     /// into its write, so a close releases all of them at once. Not disposed for the same reason as the gate:
     /// a send may still be linking to it; it owns no timer, so there is nothing to free.
     /// </summary>
+    /// <remarks>
+    /// This token, with the caller's, is the only thing that ends a wait for the gate. The send deadline is
+    /// armed once the gate is taken and bounds that one write: a write that misses it closes the session,
+    /// and the close releases the waiters. A peer that is slow but keeps taking writes is never cut, however
+    /// long the queue behind it.
+    /// </remarks>
     private readonly CancellationTokenSource _lifetime = new CancellationTokenSource();
 
     private TaskCompletionSource<bool>? _pollTcs;
@@ -88,15 +95,17 @@ public class EngineIOSession : IEngineIOSession
 
     /// <summary>
     /// Wires the WebSocket transport: the write callback, how to abort the socket when the session closes,
-    /// and the deadline for one send (wait for the gate plus the write).
+    /// and the deadline for one write.
     /// </summary>
     internal void AttachWebSocket(
         Func<ProtocolMessage, CancellationToken, Task> send, Action abort, TimeSpan sendTimeout, ILogger logger)
     {
-        WebSocketSend = send;
         _abortTransport = abort;
         _sendTimeout = sendTimeout;
         _logger = logger;
+
+        // Last: a send that sees the callback must also see the deadline and the logger.
+        WebSocketSend = send;
 
         // Closed before the transport was attached: the socket must not outlive the session.
         if (Volatile.Read(ref _shutDown) == 1) abort();
@@ -105,21 +114,19 @@ public class EngineIOSession : IEngineIOSession
     /// <inheritdoc />
     /// <remarks>
     /// A send on a closed session completes without writing and without an error, whether the session was
-    /// closed before the call, while the send waited for the gate, or while its write was in flight. A send
-    /// on the WebSocket transport that is not done within the send deadline closes the session and throws a
-    /// <see cref="TimeoutException"/>.
+    /// closed before the call, while the send waited for the gate, or while its write was in flight. On the
+    /// WebSocket transport the send deadline bounds the write, not the wait for the gate: a write that is not
+    /// done in time closes the session and its sender gets a <see cref="TimeoutException"/>, also when the
+    /// aborted socket made the receive pump close the session first.
     /// </remarks>
     public async Task SendAsync(ProtocolMessage message, CancellationToken cancellationToken)
     {
         if (_disposed || !IsOpen) return;
 
         using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
-        var sendTimeout = _sendTimeout;
-        if (sendTimeout > TimeSpan.Zero && CurrentTransport == TransportProtocol.WebSocket && WebSocketSend != null)
-        {
-            sendCts.CancelAfter(sendTimeout);
-        }
-
+        CancellationTokenSource? deadline = null;
+        CancellationTokenSource? writeCts = null;
+        var sendTimeout = Timeout.InfiniteTimeSpan;
         var holdsGate = false;
         try
         {
@@ -131,31 +138,45 @@ public class EngineIOSession : IEngineIOSession
 
             if (CurrentTransport == TransportProtocol.WebSocket && WebSocketSend != null)
             {
-                await WebSocketSend(message, sendCts.Token).ConfigureAwait(false);
+                var writeToken = sendCts.Token;
+                sendTimeout = _sendTimeout;
+                if (sendTimeout > TimeSpan.Zero)
+                {
+                    deadline = new CancellationTokenSource(sendTimeout);
+                    writeCts = CancellationTokenSource.CreateLinkedTokenSource(sendCts.Token, deadline.Token);
+                    writeToken = writeCts.Token;
+                }
+
+                await WebSocketSend(message, writeToken).ConfigureAwait(false);
                 return;
             }
 
             _sendQueue.Enqueue(message);
             SignalPoll();
         }
+        catch (Exception) when (deadline?.IsCancellationRequested == true && !cancellationToken.IsCancellationRequested)
+        {
+            // This write missed its own deadline. Its cancellation aborted the socket, so the receive pump may
+            // have closed the session already; the timeout is still this sender's to report. Logged once per
+            // session: the gate admits one write at a time and the session is closed before the gate is
+            // released, so no later write can start.
+            var closedHere = ShutDown();
+            _logger.LogWarning(
+                "Send timeout for session {Sid} after {Seconds}s; closing", Sid, sendTimeout.TotalSeconds);
+            if (closedHere) OnClose?.Invoke();
+            throw new TimeoutException(string.Format(
+                CultureInfo.InvariantCulture,
+                "Send to session {0} did not complete within {1}s; the session was closed.",
+                Sid, sendTimeout.TotalSeconds));
+        }
         catch (Exception) when (_lifetime.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
             // Closed while this send waited or wrote. Dropped, the same as a send after the close.
         }
-        catch (Exception) when (sendCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-        {
-            // Senders queued in the same instant miss the deadline together. Only the one that closes the
-            // session reports it; for the others the session was closed while they waited.
-            if (!ShutDown()) return;
-
-            _logger.LogWarning(
-                "Send timeout for session {Sid} after {Seconds}s; closing", Sid, sendTimeout.TotalSeconds);
-            OnClose?.Invoke();
-            throw new TimeoutException(
-                $"Send to session {Sid} did not complete within {sendTimeout.TotalSeconds}s; the session was closed.");
-        }
         finally
         {
+            writeCts?.Dispose();
+            deadline?.Dispose();
             if (holdsGate) _sendGate.Release();
         }
     }

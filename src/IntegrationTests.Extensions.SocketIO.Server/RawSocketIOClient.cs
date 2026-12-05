@@ -15,11 +15,14 @@ namespace IntegrationTests.Extensions.SocketIO.Server;
 /// </summary>
 internal sealed class RawSocketIOClient : IAsyncDisposable
 {
+    private const int PaceUnit = 64 * 1024;
+
     private readonly ClientWebSocket _ws = new();
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentDictionary<string, DateTime> _events = new();
     private volatile bool _stopReading;
     private Task? _readLoop;
+    private int _unpacedBytes;
 
     private RawSocketIOClient()
     {
@@ -55,6 +58,14 @@ internal sealed class RawSocketIOClient : IAsyncDisposable
     /// Stops reading after the frame that is currently awaited. Pings go unanswered from then on.
     /// </summary>
     public void StopReading() => _stopReading = true;
+
+    /// <summary>
+    /// Pause after every 64 KB read: a client that keeps reading, at a limited rate. Zero reads at full speed.
+    /// </summary>
+    public TimeSpan ReadDelay { get; set; }
+
+    /// <summary>Number of distinct events received so far.</summary>
+    public int EventCount => _events.Count;
 
     /// <summary>Arrival time of the event whose first argument is <paramref name="label"/>, if it arrived.</summary>
     public bool TryGetArrival(string label, out DateTime arrivedAt) => _events.TryGetValue(label, out arrivedAt);
@@ -132,10 +143,24 @@ internal sealed class RawSocketIOClient : IAsyncDisposable
             result = await _ws.ReceiveAsync(new ArraySegment<byte>(buffer), cancellationToken).ConfigureAwait(false);
             if (result.MessageType == WebSocketMessageType.Close) return null;
             ms.Write(buffer, 0, result.Count);
+            await PaceAsync(result.Count, cancellationToken).ConfigureAwait(false);
         }
         while (!result.EndOfMessage);
 
         return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+    }
+
+    /// <summary>Applies <see cref="ReadDelay"/> once per 64 KB, however the socket splits the reads.</summary>
+    private async Task PaceAsync(int bytesRead, CancellationToken cancellationToken)
+    {
+        if (ReadDelay <= TimeSpan.Zero) return;
+
+        _unpacedBytes += bytesRead;
+        while (_unpacedBytes >= PaceUnit)
+        {
+            _unpacedBytes -= PaceUnit;
+            await Task.Delay(ReadDelay, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private Task SendTextAsync(string text) =>

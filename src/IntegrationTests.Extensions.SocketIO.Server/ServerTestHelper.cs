@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -14,11 +15,15 @@ namespace IntegrationTests.Extensions.SocketIO.Server;
 
 public class ServerTestHelper : IAsyncDisposable
 {
+    private readonly ListLoggerProvider _logs = new();
     private WebApplication? _app;
 
     public int Port { get; private set; }
     public Uri ServerUri => new($"http://localhost:{Port}");
     public ISocketIOServer Server { get; private set; } = null!;
+
+    /// <summary>Every entry the server logged at Warning or above, in order.</summary>
+    public IReadOnlyList<(LogLevel Level, string Message)> Logs => _logs.Entries;
 
     public static async Task<ServerTestHelper> CreateAndStartAsync(
         Action<SocketIOServerOptions>? configureOptions = null,
@@ -38,6 +43,7 @@ public class ServerTestHelper : IAsyncDisposable
         });
         builder.WebHost.UseUrls($"http://localhost:{helper.Port}");
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
+        builder.Logging.AddProvider(helper._logs);
 
         helper._app = builder.Build();
         helper._app.UseCors();
