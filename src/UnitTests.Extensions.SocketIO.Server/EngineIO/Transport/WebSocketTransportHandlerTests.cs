@@ -447,6 +447,51 @@ public class WebSocketTransportHandlerTests
         socket.State.Should().Be(System.Net.WebSockets.WebSocketState.Aborted, "the close aborts the socket");
     }
 
+    [Fact(DisplayName = "WST-014: a logger that throws on the send-timeout warning does not stop the session from closing")]
+    public async Task WST014()
+    {
+        var sut = new WebSocketTransportHandler(
+            new ThrowingLogger(), new WebSocketFrameCodecV3(), new WebSocketFrameCodecV4(),
+            new SocketIOServerOptions { SendTimeout = 300 });
+
+        var session = NewSession();
+        var closes = 0;
+        session.OnClose = () => Interlocked.Increment(ref closes);
+
+        // The pump's read stays pending after the abort, so the sender whose write missed the deadline is the
+        // one that closes the session; the pump cannot run the close callback in its place.
+        var socket = new FakeWebSocket { BlockSends = true, AbortLeavesReadPending = true };
+        using var stop = new CancellationTokenSource();
+        var loop = sut.HandleAsync(socket, session, stop.Token);
+
+        var send = session.SendAsync("42[\"first\"]", CancellationToken.None);
+        var completed = await Task.WhenAny(send, Task.Delay(2000));
+        completed.Should().BeSameAs(send, "the send is bounded by the deadline");
+        send.IsFaulted.Should().BeTrue("the sender still gets a failure");
+        session.IsOpen.Should().BeFalse("a missed deadline closes the session");
+        Volatile.Read(ref closes).Should().Be(1, "the close callback runs, so the session is unregistered");
+
+        stop.Cancel();
+        await WithTimeoutAsync(loop, 1000, "the receive pump ends");
+        Volatile.Read(ref closes).Should().Be(1, "the session is closed once");
+    }
+
+    private sealed class ThrowingLogger : ILogger<WebSocketTransportHandler>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (formatter(state, exception).StartsWith("Send timeout", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("logger failed");
+            }
+        }
+    }
+
     private static void InterlockedMax(ref int target, int value)
     {
         int current;

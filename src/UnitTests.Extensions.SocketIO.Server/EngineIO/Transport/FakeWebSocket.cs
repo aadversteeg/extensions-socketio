@@ -52,6 +52,12 @@ internal sealed class FakeWebSocket : WebSocket
     /// </summary>
     public Func<Task>? OnSendCancelled { get; set; }
 
+    /// <summary>
+    /// When set, an abort fails the pending writes but leaves the pending read waiting. Lets a test fix the
+    /// other order: the sender whose write missed the deadline closes the session, not the receive pump.
+    /// </summary>
+    public bool AbortLeavesReadPending { get; set; }
+
     /// <summary>Number of writes that have started (blocked ones included).</summary>
     public int SendsEntered => Volatile.Read(ref _sendsEntered);
 
@@ -71,7 +77,10 @@ internal sealed class FakeWebSocket : WebSocket
     {
         _state = WebSocketState.Aborted;
         _aborted.TrySetResult(true);
-        _inbound.Writer.TryComplete(new WebSocketException(WebSocketError.InvalidState, "aborted"));
+        if (!AbortLeavesReadPending)
+        {
+            _inbound.Writer.TryComplete(new WebSocketException(WebSocketError.InvalidState, "aborted"));
+        }
     }
 
     public override Task CloseAsync(

@@ -162,11 +162,11 @@ public class EngineIOSession : IEngineIOSession
             // This write missed its own deadline. Its cancellation aborted the socket, so the receive pump may
             // have closed the session already; the timeout is still this sender's to report. Logged once per
             // session: the gate admits one write at a time and the session is closed before the gate is
-            // released, so no later write can start.
-            var closedHere = ShutDown();
+            // released, so no later write can start. The close callback runs before the log, so a logger that
+            // throws cannot leave the session registered.
+            if (ShutDown()) OnClose?.Invoke();
             _logger.LogWarning(
                 "Send timeout for session {Sid} after {Seconds}s; closing", Sid, sendTimeout.TotalSeconds);
-            if (closedHere) OnClose?.Invoke();
             throw new TimeoutException(string.Format(
                 CultureInfo.InvariantCulture,
                 "Send to session {0} did not complete within {1}s; the session was closed.",
